@@ -85,7 +85,7 @@ jobs:
       # Interceptor's CI only covers app integration, so the package's own unit tests run here.
       - name: Run MudmouthTests
         run: |
-          xcodebuild test-without-building -scheme Mudmouth \
+          xcodebuild test -scheme Mudmouth \
             -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
             -destination-timeout 120 \
             -derivedDataPath "$RUNNER_TEMP/MudmouthDerivedData" \
