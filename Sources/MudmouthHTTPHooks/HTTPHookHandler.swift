@@ -156,6 +156,7 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
     /// Reported for the exchanges that are still unfinished when the connection is torn down.
     private var failureReason = HTTPExchangeFailureReason.aborted
     private var refusingRequest = false
+    private var refusingUpgrade = false
     private var refusalSent = false
     private var exchanges: [Exchange] = []
     private var readHeld = false
@@ -232,6 +233,8 @@ private extension HTTPHookHandler {
         responseEndsPending = 0
         reportUnfinished(exchanges.count, reason: failureReason)
         exchanges.removeAll()
+        // Not before: a failure makes the observer give up the earlier exchanges that are still outstanding.
+        reportUnfinished(refusingUpgrade ? 1 : 0, reason: .unsupportedUpgrade)
         inboundQueueBytes = 0
         outboundQueueBytes = 0
         retainedBytes = 0
@@ -378,6 +381,7 @@ private extension HTTPHookHandler {
     func beginRequest(_ head: HTTPRequestHead, context: ChannelHandlerContext) {
         if head.method == .CONNECT || HTTPHookMessage.isUpgrade(head.headers) {
             refusingRequest = true
+            refusingUpgrade = head.method != .CONNECT
             holdOwnRead()
             inboundQueue.removeAll()
             inboundQueueBytes = 0

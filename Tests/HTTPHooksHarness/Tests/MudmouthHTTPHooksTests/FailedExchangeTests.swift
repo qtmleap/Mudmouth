@@ -15,6 +15,7 @@ import XCTest
 final class FailedExchangeTests: XCTestCase {
     private let aborted = "obs:failed api.example.com aborted"
     private let reset = "obs:failed api.example.com upstream_reset"
+    private let unsupportedUpgrade = "obs:failed api.example.com unsupported_upgrade"
 
     private func failures(_ rig: Rig) -> [String] {
         rig.recorder.matching(prefix: "obs:failed")
@@ -98,6 +99,75 @@ final class FailedExchangeTests: XCTestCase {
         }
     }
 
+    private func sendUpgrade(_ rig: Rig) async throws {
+        try await rig.sendRequest(
+            .head(Fixture.requestHead(.GET, uri: "/socket", hostHeader: "evil.example.com", contentType: nil, contentLength: nil,
+                                      extra: [("Connection", "Upgrade"), ("Upgrade", "websocket")])),
+            .end(nil),
+        )
+    }
+
+    private func refusals(_ rig: Rig) -> Int {
+        rig.sentDownstream.count {
+            if case .responseHead(501, _) = $0 {
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    func testRefusedUpgradeIsReportedOnce() async throws {
+        for processor in [false, true] {
+            try await Rig.run(installProcessor: processor) { rig in
+                try await sendUpgrade(rig)
+                _ = try await rig.waitDownstream(2)
+                try await expectTrue(rig.waitForClose())
+                XCTAssertEqual(refusals(rig), 1)
+                XCTAssertEqual(rig.sentUpstream, [])
+                XCTAssertEqual(rig.recorder.matching(prefix: "obs:"), [unsupportedUpgrade])
+            }
+        }
+    }
+
+    /// Observers give up all outstanding exchanges on a failure, so an earlier one must be complete before the report.
+    func testRefusedUpgradeIsReportedAfterTheEarlierExchange() async throws {
+        try await Rig.run(installProcessor: false) { rig in
+            try await sendGet(rig)
+            try await sendUpgrade(rig)
+            XCTAssertEqual(failures(rig), [])
+            try await rig.sendJSONResponse(Fixture.json)
+            _ = try await rig.waitDownstream(5)
+            try await expectTrue(rig.waitForClose())
+            XCTAssertEqual(refusals(rig), 1)
+            XCTAssertEqual(failures(rig), [unsupportedUpgrade])
+            XCTAssertEqual(Array(rig.recorder.matching(prefix: "obs:").suffix(2)), ["obs:res-end", unsupportedUpgrade])
+        }
+    }
+
+    /// The connection ends before the 501 could be written, but the upgrade was refused all the same.
+    func testUpgradeWaitingForAnEarlierResponseIsReportedWhenTheServerCloses() async throws {
+        try await Rig.run(installProcessor: false) { rig in
+            try await sendGet(rig)
+            try await sendUpgrade(rig)
+            try await rig.upstream.close().get()
+            try await expectTrue(rig.waitForClose())
+            XCTAssertEqual(refusals(rig), 0)
+            XCTAssertEqual(failures(rig), [reset, unsupportedUpgrade])
+        }
+    }
+
+    /// A nested CONNECT is refused the same way, but it is not an upgrade.
+    func testRefusedNestedConnectIsNotReportedAsUpgrade() async throws {
+        try await Rig.run(installProcessor: false) { rig in
+            try await rig.sendRequest(.head(Fixture.requestHead(.CONNECT, uri: "nested.example.com:443", contentType: nil, contentLength: nil)))
+            _ = try await rig.waitDownstream(2)
+            try await expectTrue(rig.waitForClose())
+            XCTAssertEqual(refusals(rig), 1)
+            XCTAssertEqual(failures(rig), [])
+        }
+    }
+
     /// A failed TLS handshake already explained why the connection ended, so its requests are not reported as well.
     func testExchangesAreNotReportedAfterTheFailureOfTheConnection() throws {
         let authority = HTTPHookAuthority(host: "api.example.com")
@@ -123,6 +193,7 @@ final class FailedExchangeTests: XCTestCase {
         Minimal().exchangeFailed(host: "api.example.com", reason: HTTPExchangeFailureReason.aborted.rawValue)
         XCTAssertEqual(HTTPExchangeFailureReason.allCases.map(\.rawValue), [
             "aborted", "upstream_reset", "upstream_502", "upstream_504", "tls_client_rejected", "tls_upstream_failed",
+            "unsupported_upgrade",
         ])
     }
 }
