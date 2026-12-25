@@ -39,7 +39,7 @@ public enum MITM {
             allowedHosts: Set(targets.filter(\.capture).map { $0.host.lowercased() }),
             serverContext: serverContext,
             processor: pluginProcessor,
-            observerFactory: { ProxyRecorder(options: targets, stores: stores) },
+            observerFactory: { ProxyRecorder(options: targets, connectHost: $0.host, stores: stores) },
             hooks: HTTPHookConfiguration(onDiagnostic: onDiagnostic),
         )
     }

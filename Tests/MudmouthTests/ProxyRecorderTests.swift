@@ -118,6 +118,46 @@ public final class ProxyRecorderTests: XCTestCase {
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
     }
 
+    // MARK: - Hosts
+
+    func testTheHostHeaderIsMatchedAndRecordedInItsCanonicalForm() async throws {
+        for (header, configured) in [("example.com:443", host), ("Example.COM:443", host), ("example.com", "Example.com")] {
+            let store = try makeStore()
+            exchange("/", host: header, with: ProxyRecorder(options: [option(configured)], stores: provider(store)) { true })
+            let records = try await waitForRecords(1, in: store)
+            XCTAssertEqual(records.map(\.request.host), [host], header)
+            // The header itself is kept as it was sent.
+            XCTAssertEqual(records.first?.request.orderedHeaders.map(\.value), [header])
+            XCTAssertEqual(try store.container.mainContext.fetch(FetchDescriptor<RecordGroup>()).map(\.host), [host])
+        }
+    }
+
+    func testAnotherPortIsNotTheConfiguredHost() async throws {
+        let store = try makeStore()
+        exchange("/", host: "example.com:8443", with: ProxyRecorder(options: [option(host)], stores: provider(store)) { true })
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(try store.container.mainContext.fetchCount(FetchDescriptor<Record>()), 0)
+    }
+
+    func testTheConnectHostTakesPrecedenceOverTheHostHeader() async throws {
+        let store = try makeStore()
+        let other = "other.example.com"
+        let recorder = ProxyRecorder(options: [option(host), option(other)], connectHost: "Example.com:443", stores: provider(store)) { true }
+        exchange("/1", host: other, with: recorder)
+        exchange("/2", host: "unknown.example.com:8443", with: recorder)
+        recorder.requestHead(.init(version: .http1_0, method: .GET, uri: "/3"))
+        recorder.responseHead(.init(version: .http1_1, status: .ok))
+        recorder.responseEnd()
+        let records = try await waitForRecords(3, in: store)
+        XCTAssertEqual(records.map(\.path), ["/1", "/2", "/3"])
+        XCTAssertEqual(records.map(\.request.host), [host, host, host])
+
+        // A captured `Host` header does not make another connection recordable.
+        exchange("/4", with: ProxyRecorder(options: [option(host)], connectHost: other, stores: provider(store)) { true })
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(try paths(in: store.container.mainContext), ["/1", "/2", "/3"])
+    }
+
     // MARK: - Failures
 
     func testFailedSaveIsRolledBackFlaggedAndDoesNotPoisonTheNextOne() throws {
@@ -251,8 +291,8 @@ public final class ProxyRecorderTests: XCTestCase {
         return .init(defaults: .init(), open: { container })
     }
 
-    private func exchange(_ path: String, with recorder: ProxyRecorder) {
-        recorder.requestHead(requestHead(path))
+    private func exchange(_ path: String, host: String? = nil, with recorder: ProxyRecorder) {
+        recorder.requestHead(requestHead(path, host: host))
         recorder.responseHead(.init(version: .http1_1, status: .ok))
         recorder.responseEnd()
     }

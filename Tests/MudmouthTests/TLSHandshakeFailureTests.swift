@@ -13,6 +13,7 @@ import NIOHTTP1
 import NIOPosix
 import NIOSSL
 import os
+import SwiftData
 import X509
 import XCTest
 
@@ -109,6 +110,32 @@ public final class TLSHandshakeFailureTests: XCTestCase {
         XCTAssertEqual(failures, [])
     }
 
+    /// The recorder is created before the CONNECT arrives, so it must not miss the host that is only known afterwards.
+    func testExchangesAreRecordedUnderTheConnectHost() async throws {
+        let identity = try Identity()
+        let server = try await makeServer(tls: identity.serverContext)
+        let configuration = ModelConfiguration(isStoredInMemoryOnly: true, groupContainer: .none, cloudKitDatabase: .none)
+        let container = try ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
+        let suite = "MudmouthTests.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let stores = try RecordStoreProvider(defaults: XCTUnwrap(UserDefaults(suiteName: suite)), open: { container })
+        let options = [ProxyOption(host: "example.com", paths: [], notify: false)]
+        _ = try await run(
+            server: server, identity: identity, client: identity.trustingConfiguration, requestHost: "other.example.com:443",
+            observerFactory: { ProxyRecorder(options: options, connectHost: $0.host, stores: stores) { true } },
+        ) { client, _ in
+            _ = try await client.reply.get()
+        }
+        var recorded: [[String]] = []
+        for _ in 0 ..< 200 where recorded.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+            recorded = try await MainActor.run {
+                try container.mainContext.fetch(FetchDescriptor<Record>()).map { [$0.request.host] + $0.request.orderedHeaders.map(\.value) }
+            }
+        }
+        XCTAssertEqual(recorded, [["example.com", "other.example.com:443"]])
+    }
+
     // MARK: - Helpers
 
     private struct Identity {
@@ -163,13 +190,15 @@ public final class TLSHandshakeFailureTests: XCTestCase {
     private func run(
         server: Server, identity: Identity, client configuration: TLSConfiguration?, upstream: TLSConfiguration? = nil,
         hangUp: (@Sendable () -> HangUp)? = nil,
+        requestHost: String = "example.com",
+        observerFactory: ((HTTPHookAuthority) -> any HTTPExchangeObserving)? = nil,
         body: (Client, FailureProbe) async throws -> Void,
     ) async throws -> [String] {
         let failures = FailureProbe()
         let proxy = LocalHTTPProxy(group: group) { true }
         let address = try XCTUnwrap(server.channel.localAddress)
         let listener = try await proxy.start(
-            port: 0, allowedHosts: ["example.com"], serverContext: identity.serverContext, observerFactory: { failures },
+            port: 0, allowedHosts: ["example.com"], serverContext: identity.serverContext, observerFactory: observerFactory ?? { _ in failures },
             upstream: .init(address: { _, _ in address }, tlsConfiguration: upstream ?? identity.trustingConfiguration),
         )
         let context = try configuration.map { try NIOSSLContext(configuration: $0) }
@@ -177,7 +206,7 @@ public final class TLSHandshakeFailureTests: XCTestCase {
         let channel = try await ClientBootstrap(group: group)
             .channelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
-                    try channel.pipeline.syncOperations.addHandler(TunnelClient(context: context, hangUp: hangUp?(), reply: reply))
+                    try channel.pipeline.syncOperations.addHandler(TunnelClient(context: context, hangUp: hangUp?(), requestHost: requestHost, reply: reply))
                 }
             }
             .connect(to: XCTUnwrap(listener.localAddress)).get()
@@ -269,12 +298,14 @@ private final class TunnelClient: ChannelInboundHandler {
 
     private let context: NIOSSLContext?
     private let hangUp: HangUp?
+    private let requestHost: String
     private let reply: EventLoopPromise<String>
     private var isEstablished = false
 
-    init(context: NIOSSLContext?, hangUp: HangUp?, reply: EventLoopPromise<String>) {
+    init(context: NIOSSLContext?, hangUp: HangUp?, requestHost: String, reply: EventLoopPromise<String>) {
         self.context = context
         self.hangUp = hangUp
+        self.requestHost = requestHost
         self.reply = reply
     }
 
@@ -300,7 +331,7 @@ private final class TunnelClient: ChannelInboundHandler {
             context.fireErrorCaught(error)
         }
         // The server handler of the proxy only completes with this request, while the upstream handshake may still fail.
-        let request = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        let request = "GET / HTTP/1.1\r\nHost: \(requestHost)\r\n\r\n"
         context.writeAndFlush(wrapOutboundOut(ByteBuffer(string: request)), promise: nil)
     }
 

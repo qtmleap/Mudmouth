@@ -156,10 +156,11 @@ public enum HTTP {
         /// The body was longer than what is recorded in `data`.
         public var isBodyTruncated: Bool = false
 
-        init(head: HTTPRequestHead) {
+        /// - Parameter host: The canonical host to record. By default the one of the `Host` header, which must exist then.
+        init(head: HTTPRequestHead, host: String? = nil) {
             id = .init()
             version = head.version.description
-            host = head.host!
+            self.host = host ?? head.host!
             path = head.uri
             method = head.method.rawValue
             header = head.headers.data

@@ -108,12 +108,13 @@ final class LocalHTTPProxy: @unchecked Sendable {
     // MARK: Internal
 
     /// Binds `127.0.0.1:port`; pass `0` to let the system pick and read it from the returned channel.
+    /// - Parameter observerFactory: Called when a connection was accepted, so its authority has no host before the CONNECT.
     func start(
         port: Int = 6836,
         allowedHosts: Set<String>,
         serverContext: NIOSSLContext,
         processor: (any HTTPPluginProcessing)? = nil,
-        observerFactory: @escaping () -> (any HTTPExchangeObserving)? = { nil },
+        observerFactory: @escaping (HTTPHookAuthority) -> (any HTTPExchangeObserving)? = { _ in nil },
         upstream: HTTPProxyUpstream = .init(),
         hooks: HTTPHookConfiguration = .init(),
     ) async throws -> Channel {
@@ -130,7 +131,7 @@ final class LocalHTTPProxy: @unchecked Sendable {
                 .childChannelInitializer { channel in
                     guard channels.register(channel, generation: generation) else { return channel.close() }
                     let authority = HTTPHookAuthority()
-                    let observer = observerFactory()
+                    let observer = observerFactory(authority)
                     return channel.pipeline.addHandlers(
                         [
                             CaptureConsentHandler(isConsentGranted: isConsentGranted),

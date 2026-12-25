@@ -25,6 +25,7 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     public static let historyDidChangeNotification = "jp.qleap.mudmouth.historyDidChange"
 
     private let options: [ProxyOption]
+    private let connectHost: () -> String?
     /// Without an available store traffic is still forwarded, just not recorded.
     private let stores: RecordStoreProvider
     private let isConsentGranted: @Sendable () -> Bool
@@ -47,25 +48,29 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     /// Header and body bytes kept across all hosts. The oldest records are deleted beyond it.
     static let maxTotalRecordedBytes = 256 * 1_024 * 1_024
 
+    /// - Parameter connectHost: The authenticated CONNECT host. It takes precedence over the untrusted `Host` header and
+    ///   is evaluated for every request, because the recorder of a connection is created before its CONNECT arrives.
     init(
-        options: [ProxyOption] = [], stores: RecordStoreProvider,
+        options: [ProxyOption] = [], connectHost: @autoclosure @escaping () -> String? = nil, stores: RecordStoreProvider,
         isConsentGranted: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
     ) {
         self.options = options
+        self.connectHost = connectHost
         self.stores = stores
         self.isConsentGranted = isConsentGranted
     }
 
+    /// - Parameter host: In its canonical form.
     private func captureOption(for host: String) -> ProxyOption? {
-        options.first { $0.capture && $0.host == host }
+        options.first { $0.capture && $0.host.lowercased() == host }
     }
 
     public func requestHead(_ head: HTTPRequestHead) {
-        guard isConsentGranted(), let host = head.host, captureOption(for: host) != nil, stores.prepare() else {
+        guard isConsentGranted(), let host = connectHost()?.canonicalHost ?? head.host, captureOption(for: host) != nil, stores.prepare() else {
             queues.append(nil)
             return
         }
-        let request = HTTP.Request(head: head)
+        let request = HTTP.Request(head: head, host: host)
         let reservation = stores.budget.makeReservation()
         guard reservation.add(bytes: request.storedByteCount) else {
             queues.append(nil)
@@ -146,12 +151,11 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
         recordFailure(host: host, reason: reason)
     }
 
-    /// Only hosts selected for capture are kept, and nothing once the consent was withdrawn. The selected host is stored
-    /// rather than the given one, which may come from an untrusted `Host` header.
+    /// Only hosts selected for capture are kept, and nothing once the consent was withdrawn.
     private func recordFailure(host: String, reason: String) {
-        guard isConsentGranted(),
-              let option = options.first(where: { $0.capture && $0.host.lowercased() == host.lowercased() }) else { return }
-        Self.addFailure(.init(host: option.host.lowercased(), reason: reason), in: stores.failures)
+        let host = host.canonicalHost
+        guard isConsentGranted(), captureOption(for: host) != nil else { return }
+        Self.addFailure(.init(host: host, reason: reason), in: stores.failures)
     }
 
     /// Takes the oldest exchange out of the queue. `nil` when it is not recorded, or dropped because too many are waiting.

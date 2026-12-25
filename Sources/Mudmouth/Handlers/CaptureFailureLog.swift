@@ -11,8 +11,9 @@ import Foundation
 /// so an update of one process never brings back what the other one erased.
 struct CaptureFailureLog: Sendable {
     struct Contents: Codable, Equatable {
-        /// Grows with every clear and is never reset. A failure that happened before a clear is not added after it.
-        var clearGeneration = 0
+        /// When the log was last erased. A failure that happened before is not added after it.
+        /// Optional, because the files of earlier versions do not have it.
+        var clearedAt: Date?
         var failures: [CaptureFailure] = []
     }
 
@@ -22,13 +23,24 @@ struct CaptureFailureLog: Sendable {
     let fileURL: URL
     /// Not the lock of the history, which is held while records are saved and deleted.
     let lockURL: URL
+    private let now: @Sendable () -> Date
 
-    init(directory: URL) {
-        fileURL = directory.appendingPathComponent("mudmouth-failures.json")
-        lockURL = directory.appendingPathComponent("mudmouth-failures.lock")
+    init(fileURL: URL, lockURL: URL, now: @escaping @Sendable () -> Date = { .init() }) {
+        self.fileURL = fileURL
+        self.lockURL = lockURL
+        self.now = now
     }
 
-    /// Needs no lock: the file is only ever replaced as a whole.
+    init(directory: URL, now: @escaping @Sendable () -> Date = { .init() }) {
+        self.init(
+            fileURL: directory.appendingPathComponent("mudmouth-failures.json"),
+            lockURL: directory.appendingPathComponent("mudmouth-failures.lock"),
+            now: now,
+        )
+    }
+
+    /// Empty only when nothing was written yet or everything was erased. Throws when the file cannot be read, and a
+    /// `DecodingError` when it is damaged. Needs no lock: the file is only ever replaced as a whole.
     func read() throws -> Contents {
         let data: Data
         do {
@@ -36,32 +48,54 @@ struct CaptureFailureLog: Sendable {
         } catch CocoaError.fileReadNoSuchFile {
             return .init()
         }
-        // A damaged file has nothing left to keep, and must not prevent new failures or a clear.
-        return (try? JSONDecoder().decode(Contents.self, from: data)) ?? .init()
+        return try JSONDecoder().decode(Contents.self, from: data)
     }
 
-    /// Returns `false` without adding anything when the log was cleared since `generation` was read.
-    func append(_ failure: CaptureFailure, generation: Int) throws -> Bool {
+    /// Returns `false` without adding anything when the log was cleared after the failure happened.
+    func append(_ failure: CaptureFailure) throws -> Bool {
         try SharedStoreLock.withLock(lockURL: lockURL) {
-            var contents = try read()
-            guard contents.clearGeneration == generation else { return false }
+            var contents: Contents
+            do {
+                contents = try read()
+            } catch is DecodingError {
+                // A damaged file has nothing left to keep. One that cannot be read may have, so it is not replaced.
+                contents = .init()
+            }
+            // A clear in the future means that the clock was set back since, so the two dates say nothing.
+            if let clearedAt = contents.clearedAt, failure.date <= clearedAt, clearedAt <= now() {
+                return false
+            }
             contents.failures = (contents.failures + [failure]).suffix(Self.maxFailures)
             try write(contents)
             return true
         }
     }
 
-    /// Returns whether there was anything to erase. The new generation is written either way.
+    /// Returns whether there was anything to erase, which includes a file that is damaged or cannot be read. The time is
+    /// written either way.
     func clear() throws -> Bool {
         try SharedStoreLock.withLock(lockURL: lockURL) {
-            let contents = try read()
-            try write(.init(clearGeneration: contents.clearGeneration + 1))
-            return !contents.failures.isEmpty
+            let contents = try? read()
+            if contents == nil {
+                // Replacing the file would keep its permissions, and with them the reason why it cannot be read.
+                unlink(fileURL.path)
+            }
+            try write(.init(clearedAt: now()))
+            return contents?.failures.isEmpty != true
         }
     }
 
     private func write(_ contents: Contents) throws {
         try JSONEncoder().encode(contents)
             .write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+}
+
+extension CaptureFailureLog.Contents {
+    /// An empty object holds no failures. Anything that is present must be intact.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        clearedAt = try container.decodeIfPresent(Date.self, forKey: .clearedAt)
+        failures = try container.decodeIfPresent([CaptureFailure].self, forKey: .failures) ?? []
     }
 }

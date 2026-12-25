@@ -10,7 +10,13 @@ import Foundation
 public extension ProxyRecorder {
     static let maxRecentFailures = CaptureFailureLog.maxFailures
 
-    /// The latest exchanges of captured hosts that never completed, oldest first. Empty when they cannot be read.
+    /// The latest exchanges of captured hosts that never completed, oldest first. Empty when there were none yet or they
+    /// were erased. Throws when they cannot be read or are damaged, so that this is not mistaken for no failures.
+    static func loadRecentFailures() throws -> [CaptureFailure] {
+        try loadRecentFailures(in: .shared)
+    }
+
+    /// Like `loadRecentFailures()`, but also empty when the failures cannot be read.
     static func recentFailures() -> [CaptureFailure] {
         recentFailures(in: .shared)
     }
@@ -27,16 +33,19 @@ extension ProxyRecorder {
     /// Failures are reported on the event loop forwarding traffic, which must not wait for the lock or the disk.
     static let failuresQueue = DispatchQueue(label: "jp.qleap.mudmouth.failures", qos: .utility)
 
-    static func recentFailures(in log: CaptureFailureLog) -> [CaptureFailure] {
-        (try? log.read().failures) ?? []
+    static func loadRecentFailures(in log: CaptureFailureLog) throws -> [CaptureFailure] {
+        try log.read().failures
     }
 
+    static func recentFailures(in log: CaptureFailureLog) -> [CaptureFailure] {
+        (try? loadRecentFailures(in: log)) ?? []
+    }
+
+    /// Never touches the disk on the caller. A clear before the failure is written still covers it, see `CaptureFailureLog`.
     static func addFailure(_ failure: CaptureFailure, in log: CaptureFailureLog) {
-        // Read before the failure is queued, so that a clear in the meantime covers it.
-        guard let generation = try? log.read().clearGeneration else { return }
         let notifier = HistoryChangeNotifier.shared
         failuresQueue.async {
-            if (try? log.append(failure, generation: generation)) == true {
+            if (try? log.append(failure)) == true {
                 notifier.historyDidChange()
             }
         }
