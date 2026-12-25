@@ -159,13 +159,14 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
     private let observer: (any HTTPExchangeObserving)?
     private let isConsentGranted: @Sendable () -> Bool
     let configuration: HTTPHookConfiguration
-    private var limits: HTTPHookLimits { configuration.limits }
+    private var limits: HTTPHookLimits {
+        configuration.limits
+    }
 
     private var closed = false
     private var refusingRequest = false
     private var refusalSent = false
     private var exchanges: [Exchange] = []
-
     private var readHeld = false
     private var pendingRead = false
 
