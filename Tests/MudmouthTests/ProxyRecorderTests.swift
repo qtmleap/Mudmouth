@@ -9,6 +9,7 @@ import Foundation
 @testable import Mudmouth
 import NIOCore
 import NIOHTTP1
+import os
 import SwiftData
 import XCTest
 
@@ -22,7 +23,7 @@ public final class ProxyRecorderTests: XCTestCase {
 
     func testPipelinedResponsesArePairedWithTheirRequestsInOrder() async throws {
         let store = try makeStore()
-        let recorder = ProxyRecorder(options: [option(host)], store: store) { true }
+        let recorder = ProxyRecorder(options: [option(host)], stores: provider(store)) { true }
         for path in ["/1", "/2"] {
             recorder.requestHead(requestHead(path))
             recorder.requestBody(ByteBuffer(string: "request \(path)"))
@@ -45,9 +46,11 @@ public final class ProxyRecorderTests: XCTestCase {
 
     func testWithoutAStoreOrConsentNothingIsRecordedAndNothingFails() async throws {
         let store = try makeStore()
+        let defaults = try makeDefaults()
+        let unavailable = RecordStoreProvider(defaults: defaults, open: { throw Failure.expected })
         let recorders = [
-            ProxyRecorder(options: [option(host)], container: nil),
-            ProxyRecorder(options: [option(host)], store: store) { false },
+            ProxyRecorder(options: [option(host)], stores: unavailable) { true },
+            ProxyRecorder(options: [option(host)], stores: provider(store)) { false },
         ]
         for recorder in recorders {
             recorder.requestHead(requestHead("/"))
@@ -64,6 +67,55 @@ public final class ProxyRecorderTests: XCTestCase {
         let defaults = try makeDefaults()
         XCTAssertNil(RecordStore.shared(defaults: defaults) { throw Failure.expected })
         XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "store_unavailable")
+    }
+
+    func testUnavailableStoreIsOpenedAgainAfterTheRetryInterval() async throws {
+        let defaults = try makeDefaults()
+        let container = try makeContainer()
+        let opener = Opener(container: container)
+        let stores = RecordStoreProvider(defaults: defaults, open: { try opener.open() }, now: { opener.now })
+        let recorder = ProxyRecorder(options: [option(host)], stores: stores) { true }
+        XCTAssertEqual(RecordStoreProvider.retryInterval, .seconds(10))
+        XCTAssertEqual(opener.attempts, 1)
+
+        // Within the interval nothing is opened, and every skipped exchange is flagged again.
+        ProxyRecorder.clearRecordingError(in: defaults)
+        opener.advance(by: .seconds(9))
+        exchange("/skipped", with: recorder)
+        XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "store_unavailable")
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(opener.attempts, 1)
+
+        // A failed attempt starts a new interval.
+        opener.advance(by: .seconds(1))
+        exchange("/failed", with: recorder)
+        try await wait { opener.attempts == 2 }
+        opener.advance(by: .seconds(9))
+        exchange("/skipped", with: recorder)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(opener.attempts, 2)
+
+        // The request that finds the store due is kept, and opening it does not hide the earlier losses yet.
+        opener.isAvailable = true
+        opener.advance(by: .seconds(1))
+        recorder.requestHead(requestHead("/recorded"))
+        try await wait { stores.storeOrFlag() != nil }
+        XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "store_unavailable")
+        recorder.responseHead(.init(version: .http1_1, status: .ok))
+        recorder.responseEnd()
+        try await wait { ProxyRecorder.lastRecordingError(in: defaults) == nil }
+        exchange("/next", with: recorder)
+        try await wait { try self.paths(in: container.mainContext).count == 2 }
+        XCTAssertEqual(try paths(in: container.mainContext), ["/recorded", "/next"])
+        XCTAssertEqual(opener.attempts, 3)
+    }
+
+    func testHostsThatAreNotCapturedDoNotReportARecordingError() throws {
+        let defaults = try makeDefaults()
+        let stores = RecordStoreProvider(defaults: defaults, open: { throw Failure.expected })
+        ProxyRecorder.clearRecordingError(in: defaults)
+        exchange("/", with: ProxyRecorder(options: [option("other.example.com")], stores: stores) { true })
+        XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
     }
 
     // MARK: - Failures
@@ -154,6 +206,60 @@ public final class ProxyRecorderTests: XCTestCase {
     @MainActor
     private final class Toggle {
         var isOn = false
+    }
+
+    /// A shared store that fails to open until it is made available, and a clock that only moves on request.
+    private final class Opener: Sendable {
+        private struct State {
+            var attempts = 0
+            var isAvailable = false
+            var now: ContinuousClock.Instant = .now
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
+        private let container: ModelContainer
+
+        init(container: ModelContainer) {
+            self.container = container
+        }
+
+        var attempts: Int { state.withLock { $0.attempts } }
+        var now: ContinuousClock.Instant { state.withLock { $0.now } }
+        var isAvailable: Bool {
+            get { state.withLock { $0.isAvailable } }
+            set { state.withLock { $0.isAvailable = newValue } }
+        }
+
+        func advance(by duration: Duration) {
+            state.withLock { $0.now += duration }
+        }
+
+        func open() throws -> ModelContainer {
+            let isAvailable = state.withLock { state in
+                state.attempts += 1
+                return state.isAvailable
+            }
+            guard isAvailable else { throw Failure.expected }
+            return container
+        }
+    }
+
+    private func provider(_ store: RecordStore) -> RecordStoreProvider {
+        let container = store.container
+        return .init(defaults: .init(), open: { container })
+    }
+
+    private func exchange(_ path: String, with recorder: ProxyRecorder) {
+        recorder.requestHead(requestHead(path))
+        recorder.responseHead(.init(version: .http1_1, status: .ok))
+        recorder.responseEnd()
+    }
+
+    private func wait(until condition: () throws -> Bool) async throws {
+        for _ in 0 ..< 200 where try !condition() {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(try condition())
     }
 
     private func option(_ host: String) -> ProxyOption {

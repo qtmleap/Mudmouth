@@ -20,11 +20,15 @@ import X509
 @MainActor
 @Observable
 public final class Mudmouth {
-    private var manager: NETunnelProviderManager? {
+    private(set) var manager: NETunnelProviderManager? {
         willSet {
             SwiftyLogger.debug("Interceptor: VPN Manager updated \(newValue)")
             // 現在の値ではなく、新しくセットする値がnilかどうかでチェックする
             isVPNInstalled = newValue != nil
+        }
+        didSet {
+            // 起動直後は状態変化の通知が来ないので、読み込んだ時点の状態を反映する
+            updateVPNStatus(manager?.connection.status ?? .invalid)
         }
     }
 
@@ -52,7 +56,7 @@ public final class Mudmouth {
     private let bundleIdentifier: String = "\(Bundle.main.bundleIdentifier!).packet-tunnel"
     private let generator: UINotificationFeedbackGenerator = .init()
     private var timer: Timer?
-    private var status: NEVPNStatus = .invalid
+    private let loadManagers: @MainActor () async throws -> [NETunnelProviderManager]
 
     /// Nintendo Switch Appがインストールされているかどうか
     /// NOTE: 一度アプリがバックグラウンドになるので、フォアグラウンドになったときにチェックすれば良い
@@ -70,12 +74,17 @@ public final class Mudmouth {
         }
     }
 
-    /// VPNに接続されているかどうか
-    /// NOTE: VPNの状態が変更されたときにチェックすれば良い
-    public private(set) var isConnected: Bool = false {
+    /// VPNの接続状態。VPN構成がない、またはまだ読み込んでいない場合は`.invalid`
+    /// NOTE: VPN構成を読み込んだときと、VPNの状態が変更されたときに更新する
+    public private(set) var vpnStatus: NEVPNStatus = .invalid {
         willSet {
-            SwiftyLogger.debug("Interceptor: isConnected changed from \(isConnected) to \(newValue)")
+            SwiftyLogger.debug("Interceptor: vpnStatus changed from \(vpnStatus.rawValue) to \(newValue.rawValue)")
         }
+    }
+
+    /// VPNに接続されているかどうか
+    public var isConnected: Bool {
+        vpnStatus == .connected
     }
 
     /// 証明書がインストールされているかどうか
@@ -121,6 +130,8 @@ public final class Mudmouth {
         SwiftyLogger.debug(configuration)
         try await manager.saveToPreferences()
         self.manager = manager
+        // 保存直後の接続は`.invalid`のことがあるので読み込み直す
+        _ = await currentVPNStatus()
     }
 
     /// ユーザーに通知の許可をリクエストする
@@ -143,9 +154,9 @@ public final class Mudmouth {
         try CaptureAuthorization.requireConsent()
         SwiftyLogger.debug("Interceptor: Starting VPN Tunnel")
         // 一応マネージャーがあるかをチェックする
-        guard let manager = try await NETunnelProviderManager.loadAllFromPreferences().first(where: { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == self.bundleIdentifier })
+        guard let manager = try await reloadManager()
         else {
-            throw NSError(domain: "Mudmouth", code: 1, userInfo: [NSLocalizedDescriptionKey: "Set up the Interceptor VPN before starting capture."])
+            throw NSError(domain: "Mudmouth", code: 1, userInfo: [NSLocalizedDescriptionKey: NSLocalizedString("ERROR_VPN_NOT_SET_UP", bundle: .module, comment: "")])
         }
         // キャプチャするドメインを指定して鍵を生成する
         let keyPair: KeyPair = try generateSiteKeyPair(hosts: options.targets(keyPath: \.capture))
@@ -174,7 +185,7 @@ public final class Mudmouth {
         SwiftyLogger.debug("Interceptor: Stopping VPN Tunnel")
         // 非同期関数はobjcで定義できないのでTaskでラップする
         Task(priority: .background, operation: {
-            if let manager = try await NETunnelProviderManager.loadAllFromPreferences().first(where: { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == self.bundleIdentifier }) {
+            if let manager = try await reloadManager() {
                 manager.connection.stopVPNTunnel()
                 generator.notificationOccurred(.success)
             }
@@ -241,18 +252,26 @@ public final class Mudmouth {
         self.init(storage: KeychainCAIdentityStorage(service: Bundle.main.bundleIdentifier!), permittedDNSDomains: permittedDNSDomains)
     }
 
-    init(storage: any CAIdentityStorage, permittedDNSDomains: [String] = Mudmouth.defaultPermittedDNSDomains, observeLifecycle: Bool = true) {
+    init(
+        storage: any CAIdentityStorage,
+        permittedDNSDomains: [String] = Mudmouth.defaultPermittedDNSDomains,
+        observeLifecycle: Bool = true,
+        loadManagers: @escaping @MainActor () async throws -> [NETunnelProviderManager] = {
+            try await NETunnelProviderManager.loadAllFromPreferences()
+        },
+    ) {
         #if DEBUG || targetEnvironment(simulator)
         SwiftyLogger.debug("Mudmouth: Initializing in DEBUG mode")
         #else
         SwiftyLogger.debug("Mudmouth: Initializing in RELEASE mode")
         #endif
+        self.loadManagers = loadManagers
         caStore = .init(storage: storage, permittedDNSDomains: permittedDNSDomains)
         reloadCAIdentity()
         guard observeLifecycle else {
             return
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(statusDidChange), name: .NEVPNStatusDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(statusDidChange(_:)), name: .NEVPNStatusDidChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(willEnterForegroundNotification), name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(didEnterBackgroundNotification), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(didBecomeActiveNotification), name: UIApplication.didBecomeActiveNotification, object: nil)
@@ -260,9 +279,27 @@ public final class Mudmouth {
 
     /// VPN接続が変化するたびに呼ばれる
     @objc
-    private func statusDidChange() {
+    func statusDidChange(_ notification: Notification) {
         SwiftyLogger.debug("Interceptor: VPN Status Changed")
-        isConnected = getConnected()
+        // 構成を読み込む前に届いた通知では、通知元の接続の状態を使う
+        let connection = manager?.connection ?? notification.object as? NEVPNConnection
+        updateVPNStatus(connection?.status ?? .invalid)
+    }
+
+    private func updateVPNStatus(_ status: NEVPNStatus) {
+        // 同じ値の代入で画面を再描画させない
+        if vpnStatus != status {
+            vpnStatus = status
+        }
+    }
+
+    /// VPN構成を読み込み直す。`vpnStatus`も更新される。失敗した場合は現在のマネージャを維持する
+    @discardableResult
+    func reloadManager() async throws -> NETunnelProviderManager? {
+        manager = try await loadManagers().first(where: {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == bundleIdentifier
+        })
+        return manager
     }
 
     /// アプリがフォアグラウンドになったときに呼ばれる
@@ -291,7 +328,7 @@ public final class Mudmouth {
             self.isAuthorized = try await getAuthorized()
             // VPN設定を読み込んでマネージャをロードする
             // NOTE: VPN設定が有効かどうかのチェックはwillSetで実行するのでgetVPNInstalledは不要
-            self.manager = try await NETunnelProviderManager.loadAllFromPreferences().first(where: { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == self.bundleIdentifier })
+            try await self.reloadManager()
         })
     }
 }
@@ -359,9 +396,5 @@ extension Mudmouth {
         SwiftyLogger.debug("Checking if notifications are authorized")
         let settings: UNNotificationSettings = try await UNUserNotificationCenter.current().notificationSettings()
         return settings.authorizationStatus == .authorized
-    }
-
-    private func getConnected() -> Bool {
-        manager?.connection.status == .connected
     }
 }

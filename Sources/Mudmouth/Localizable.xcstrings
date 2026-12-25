@@ -182,13 +182,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open VPN Settings"
+            "value" : "Open Settings"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "VPN設定を開く"
+            "value" : "設定を開く"
           }
         }
       }
@@ -214,13 +214,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open Certificate Settings"
+            "value" : "Open Settings"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "証明書設定を開く"
+            "value" : "設定を開く"
           }
         }
       }
@@ -1622,6 +1622,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "証明書の有効期間を計算できませんでした。"
+          }
+        }
+      }
+    },
+    "ERROR_VPN_NOT_SET_UP" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Set up the VPN before starting capture."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キャプチャを開始する前にVPNを設定してください。"
           }
         }
       }

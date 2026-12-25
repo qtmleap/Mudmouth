@@ -3,7 +3,8 @@ import Foundation
 /// Shared by the containing app and its packet tunnel. Missing or obsolete consent fails closed.
 public enum CaptureAuthorization {
     /// Bump whenever the disclosure changes, so existing users consent again. 2: plugin data sharing.
-    public static let version: Int = 2
+    /// 3: automatic plugin catalog synchronization.
+    public static let version: Int = 3
     public static let key = "CaptureConsentVersion"
     /// Read several times per proxied exchange, so the suite is opened only once.
     /// `UserDefaults` is documented as thread-safe but is not annotated `Sendable`.

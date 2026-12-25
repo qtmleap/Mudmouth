@@ -130,6 +130,29 @@ public final class RecordTests: XCTestCase {
         XCTAssertEqual(try paths(host: "a.example.com", in: context), ["/5"])
     }
 
+    // MARK: - Summary
+
+    func testStatusIsCachedOnTheRecordAndSearchable() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let response = HTTP.Response(head: .init(version: .http1_1, status: .notFound))
+        context.insert(Record(method: .GET, path: "/missing", request: makeRequest(path: "/missing"), response: response))
+        context.insert(Record(container: .init(request: makeRequest(path: "/ok"), response: makeResponse())))
+        try context.save()
+
+        let descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.cachedStatusCode == 404 })
+        let record = try XCTUnwrap(context.fetch(descriptor).first)
+        XCTAssertEqual(try context.fetchCount(descriptor), 1)
+        XCTAssertEqual(record.path, "/missing")
+        XCTAssertEqual(record.cachedStatusPhrase, "Not Found")
+        XCTAssertEqual(record.code, 404)
+        XCTAssertEqual(record.phrase, "Not Found")
+
+        let other = try XCTUnwrap(context.fetch(FetchDescriptor<Record>(predicate: #Predicate { $0.path == "/ok" })).first)
+        XCTAssertEqual(other.cachedStatusCode, 200)
+        XCTAssertEqual(other.cachedStatusPhrase, "OK")
+    }
+
     // MARK: - Consent
 
     func testConsentToPreviousDisclosureIsNotAccepted() throws {
@@ -137,8 +160,11 @@ public final class RecordTests: XCTestCase {
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { store.removePersistentDomain(forName: suite) }
 
-        store.set(1, forKey: CaptureAuthorization.key)
-        XCTAssertFalse(CaptureAuthorization.isGranted(in: store))
+        XCTAssertEqual(CaptureAuthorization.version, 3)
+        for previous in 1 ... 2 {
+            store.set(previous, forKey: CaptureAuthorization.key)
+            XCTAssertFalse(CaptureAuthorization.isGranted(in: store))
+        }
         CaptureAuthorization.grant(in: store)
         XCTAssertTrue(CaptureAuthorization.isGranted(in: store))
         CaptureAuthorization.revoke(in: store)

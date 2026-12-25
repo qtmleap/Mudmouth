@@ -47,6 +47,10 @@ public final class ModelContainerTests: XCTestCase {
         XCTAssertEqual(record.path, "/old")
         XCTAssertEqual(record.host?.host, "example.com")
         XCTAssertEqual(record.storedByteCount, 0)
+        XCTAssertNil(record.cachedStatusCode)
+        XCTAssertNil(record.cachedStatusPhrase)
+        XCTAssertEqual(record.code, 200)
+        XCTAssertEqual(record.phrase, "OK")
         XCTAssertNil(record.request.rawHeadersData)
         XCTAssertFalse(record.request.isBodyTruncated)
         XCTAssertFalse(record.response.isBodyTruncated)
@@ -56,6 +60,8 @@ public final class ModelContainerTests: XCTestCase {
         let expected = record.request.header.count + 4 + record.response.header.count + 2
         XCTAssertEqual(try ProxyRecorder.measureLegacyRecords(in: context), expected)
         XCTAssertNil(try ProxyRecorder.measureLegacyRecords(in: context))
+        XCTAssertEqual(record.cachedStatusCode, 200)
+        XCTAssertEqual(record.cachedStatusPhrase, "OK")
         XCTAssertEqual(try ProxyRecorder.totalRecordedBytes(in: context), expected)
         // New captures join the migrated history.
         XCTAssertNotNil(RecordStore(container: container, defaults: .init()).save(.init(

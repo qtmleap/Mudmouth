@@ -38,6 +38,10 @@ public final class Record: Identifiable {
     /// Header and body bytes of both messages, so the history size is known without loading any body.
     /// `0` marks a record saved before this was tracked.
     var storedByteCount: Int = 0
+    /// Copies of the response status, so lists and searches need not load the response and its body.
+    /// `nil` on records saved before these were kept.
+    public var cachedStatusCode: Int?
+    public var cachedStatusPhrase: String?
 
     init(container: HTTP.MessageContainer) {
         id = .init()
@@ -46,6 +50,8 @@ public final class Record: Identifiable {
         request = container.request
         response = container.response
         storedByteCount = container.request.storedByteCount + container.response.storedByteCount
+        cachedStatusCode = Int(container.response.code)
+        cachedStatusPhrase = container.response.phrase
     }
 
     init(method: HTTPMethod, path: String, request: HTTP.Request, response: HTTP.Response) {
@@ -55,6 +61,8 @@ public final class Record: Identifiable {
         self.request = request
         self.response = response
         storedByteCount = request.storedByteCount + response.storedByteCount
+        cachedStatusCode = Int(response.code)
+        cachedStatusPhrase = response.phrase
     }
 
     public var queries: HTTP.Parameters {
@@ -72,11 +80,11 @@ public final class Record: Identifiable {
     }
 
     public var code: UInt {
-        response.code
+        cachedStatusCode.flatMap(UInt.init(exactly:)) ?? response.code
     }
 
     public var phrase: String {
-        response.phrase
+        cachedStatusPhrase ?? response.phrase
     }
 
     public var cookies: HTTP.Parameters {

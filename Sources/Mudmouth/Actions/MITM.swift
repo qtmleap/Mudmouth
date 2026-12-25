@@ -33,13 +33,13 @@ public enum MITM {
             certificateChain: [.certificate(NIOSSLCertificate(bytes: keyPair.certificate.derBytes, format: .der))],
             privateKey: .privateKey(NIOSSLPrivateKey(bytes: keyPair.privateKey.derBytes, format: .der)),
         ))
-        // Opened once per tunnel run. Without it, traffic is still forwarded.
-        let store = RecordStore.shared()
+        // Shared by all connections of this run. Without an open store, traffic is still forwarded.
+        let stores = RecordStoreProvider()
         _ = try await proxy.start(
             allowedHosts: Set(targets.filter(\.capture).map { $0.host.lowercased() }),
             serverContext: serverContext,
             processor: pluginProcessor,
-            observerFactory: { ProxyRecorder(options: targets, store: store) },
+            observerFactory: { ProxyRecorder(options: targets, stores: stores) },
             hooks: HTTPHookConfiguration(onDiagnostic: onDiagnostic),
         )
     }

@@ -22,8 +22,8 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     public static let recordingErrorKey = "mudmouth.recording.lastError"
 
     private let options: [ProxyOption]
-    /// `nil` when the history is unavailable: traffic is still forwarded, just not recorded.
-    private let store: RecordStore?
+    /// Without an available store traffic is still forwarded, just not recorded.
+    private let stores: RecordStoreProvider
     private let isConsentGranted: @Sendable () -> Bool
     /// One slot per outstanding exchange, in FIFO order. `nil` keeps the association for a hostless request
     /// or one that must not be recorded, so later responses never pair with the wrong request.
@@ -37,20 +37,20 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     static let maxTotalRecordedBytes = 256 * 1_024 * 1_024
 
     init(
-        options: [ProxyOption] = [], store: RecordStore?,
+        options: [ProxyOption] = [], stores: RecordStoreProvider,
         isConsentGranted: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
     ) {
         self.options = options
-        self.store = store
+        self.stores = stores
         self.isConsentGranted = isConsentGranted
     }
 
-    convenience init(options: [ProxyOption] = [], container: ModelContainer?) {
-        self.init(options: options, store: container.map { RecordStore(container: $0) })
+    private func captureOption(for host: String) -> ProxyOption? {
+        options.first { $0.capture && $0.host == host }
     }
 
     public func requestHead(_ head: HTTPRequestHead) {
-        guard store != nil, isConsentGranted(), head.host != nil else {
+        guard isConsentGranted(), let host = head.host, captureOption(for: host) != nil, stores.prepare() else {
             queues.append(nil)
             return
         }
@@ -87,8 +87,8 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     }
 
     private func persist(_ queue: HTTP.MessageContainer) {
-        guard let store, queue.response != nil, isConsentGranted(),
-              let option = options.first(where: { $0.capture && $0.host == queue.request.host }) else { return }
+        guard queue.response != nil, isConsentGranted(), let option = captureOption(for: queue.request.host),
+              let store = stores.storeOrFlag() else { return }
         Task { @MainActor [isConsentGranted] in
             guard isConsentGranted(), let recordID = store.save(queue)?.uuidString,
                   isConsentGranted(), option.notify,
@@ -137,7 +137,10 @@ extension ProxyRecorder {
     }
 
     static func setRecordingError(_ error: RecordingError, in defaults: UserDefaults) {
-        defaults.set(error.rawValue, forKey: recordingErrorKey)
+        // Called for every skipped exchange, so avoid writing the same reason again.
+        if lastRecordingError(in: defaults) != error.rawValue {
+            defaults.set(error.rawValue, forKey: recordingErrorKey)
+        }
     }
 
     static func clearRecordingError(in defaults: UserDefaults) {
@@ -206,6 +209,8 @@ extension ProxyRecorder {
         guard !records.isEmpty else { return nil }
         for record in records {
             record.storedByteCount = max(1, record.request.storedByteCount + record.response.storedByteCount)
+            record.cachedStatusCode = Int(record.response.code)
+            record.cachedStatusPhrase = record.response.phrase
         }
         try context.save()
         return records.reduce(0) { $0 + $1.storedByteCount }
