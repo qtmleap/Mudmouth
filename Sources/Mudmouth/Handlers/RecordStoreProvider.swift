@@ -27,7 +27,7 @@ final class RecordStoreProvider: Sendable {
     nonisolated(unsafe) let defaults: UserDefaults
     let failures: CaptureFailureLog
     private let state: OSAllocatedUnfairLock<State>
-    private let open: @Sendable () throws -> ModelContainer
+    private let openStore: @Sendable () -> RecordStore?
     private let now: @Sendable () -> ContinuousClock.Instant
 
     /// Makes the first attempt immediately. A failure is flagged as the recording error.
@@ -37,20 +37,24 @@ final class RecordStoreProvider: Sendable {
         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
         budget: RecordingBudget = .init(),
         failures: CaptureFailureLog = .shared,
+        lockURL: URL? = nil,
+        lockTimeout: TimeInterval = RecordStore.defaultLockTimeout,
     ) {
         self.failures = failures
         // Hosts that failed before the failures moved to their own file must not stay behind unseen.
         defaults.removeObject(forKey: ProxyRecorder.legacyFailuresKey)
         self.budget = budget
         self.defaults = defaults
-        self.open = open
         self.now = now
-        let store = RecordStore.shared(defaults: defaults, open: open)
+        nonisolated(unsafe) let defaults = defaults
+        openStore = { RecordStore.shared(defaults: defaults, lockURL: lockURL, lockTimeout: lockTimeout, open: open) }
+        let store = openStore()
         state = .init(initialState: State(store: store, retryAt: now() + Self.retryInterval))
     }
 
     /// Whether a new exchange should be kept: the store is open, or an attempt to open it is running.
     /// Starts that attempt when one is due. It never runs on the caller, which is the event loop forwarding traffic.
+    /// Otherwise the exchange is lost, which is flagged and counted.
     func prepare() -> Bool {
         let (isRecordable, shouldOpen) = state.withLock { state in
             if state.store != nil || state.isOpening {
@@ -66,23 +70,24 @@ final class RecordStoreProvider: Sendable {
             Task.detached(priority: .utility) { self.reopen() }
         }
         if !isRecordable {
-            ProxyRecorder.setRecordingError(.storeUnavailable, in: defaults)
+            ProxyRecorder.flagLostExchange(.storeUnavailable, in: defaults)
         }
         return isRecordable
     }
 
-    /// The store for a finished exchange. Without one the exchange is lost, which is flagged.
-    func storeOrFlag() -> RecordStore? {
+    /// The store for a finished exchange. Without one the exchange is lost, which is flagged and counted.
+    /// - Parameter isCounted: Whether the exchange was counted as dropped before, because it is incomplete.
+    func storeOrFlag(isCounted: Bool = false) -> RecordStore? {
         let store = state.withLock { $0.store }
         if store == nil {
-            ProxyRecorder.setRecordingError(.storeUnavailable, in: defaults)
+            ProxyRecorder.flagLostExchange(.storeUnavailable, isCounted: isCounted, in: defaults)
         }
         return store
     }
 
     /// Only a saved exchange clears the recording error, so a successful attempt leaves it in place.
     private func reopen() {
-        let store = RecordStore.shared(defaults: defaults, open: open)
+        let store = openStore()
         state.withLock { state in
             state.store = store
             state.isOpening = false

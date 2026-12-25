@@ -29,10 +29,12 @@ public enum MITM {
               let targetData = options[NEVPNConnectionProxyTargets] as? Data,
               let targets = try? decoder.decode([ProxyOption].self, from: targetData)
         else { throw LocalProxyChannels.Failure.invalidOptions }
-        let serverContext = try NIOSSLContext(configuration: TLSConfiguration.makeServerConfiguration(
+        var configuration = try TLSConfiguration.makeServerConfiguration(
             certificateChain: [.certificate(NIOSSLCertificate(bytes: keyPair.certificate.derBytes, format: .der))],
             privateKey: .privateKey(NIOSSLPrivateKey(bytes: keyPair.privateKey.derBytes, format: .der)),
-        ))
+        )
+        configuration.minimumTLSVersion = .tlsv12
+        let serverContext = try NIOSSLContext(configuration: configuration)
         // Shared by all connections of this run. Without an open store, traffic is still forwarded.
         let stores = RecordStoreProvider()
         _ = try await proxy.start(

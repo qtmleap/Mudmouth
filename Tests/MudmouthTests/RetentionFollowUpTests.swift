@@ -18,7 +18,7 @@ import XCTest
 public final class RetentionFollowUpTests: XCTestCase {
     func testTotalLimitIsMetWithoutAnotherExchange() async throws {
         let (defaults, container) = try (makeDefaults(), makeContainer())
-        let context = container.mainContext
+        var context: ModelContext { container.makeContext() }
         let small = message("/small").request.storedByteCount + message("/small").response.storedByteCount
         let large = message("/large", size: 100 * small)
         let largeBytes = large.request.storedByteCount + large.response.storedByteCount
@@ -27,13 +27,14 @@ public final class RetentionFollowUpTests: XCTestCase {
         XCTAssertGreaterThan(limit - limit / 8, largeBytes)
         let store = RecordStore(container: container, defaults: defaults, maxTotalBytes: limit, followUpDelay: .milliseconds(1))
         for _ in 0 ..< 80 {
-            XCTAssertNotNil(store.save(message("/small")))
+            XCTAssertNotNil(store.saveAndWait(message("/small")))
         }
-        XCTAssertNotNil(store.save(large))
+        XCTAssertNotNil(store.saveAndWait(large, isPausing: true))
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Record>()), 49)
         XCTAssertGreaterThan(try ProxyRecorder.totalRecordedBytes(in: context), limit)
         // It is not finished yet, but nothing went wrong.
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
+        store.writer.queue.resume()
 
         try await wait { try ProxyRecorder.totalRecordedBytes(in: context) <= limit }
         XCTAssertEqual(try newestPath(in: context), "/large")
@@ -43,12 +44,12 @@ public final class RetentionFollowUpTests: XCTestCase {
 
     func testHostLimitIsMetWithoutAnotherExchangeAndTheLockIsFreeInBetween() async throws {
         let (defaults, container) = try (makeDefaults(), makeContainer())
-        let context = container.mainContext
+        var context: ModelContext { container.makeContext() }
         let lockURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).lock")
         addTeardownBlock { try? FileManager.default.removeItem(at: lockURL) }
         let unlimited = RecordStore(container: container, defaults: defaults, lockURL: lockURL)
         for index in 0 ..< 100 {
-            XCTAssertNotNil(unlimited.save(message("/\(index)")))
+            XCTAssertNotNil(unlimited.saveAndWait(message("/\(index)")))
         }
         let passes = OSAllocatedUnfairLock(initialState: 0)
         var operations = RecordStore.Operations()
@@ -59,10 +60,11 @@ public final class RetentionFollowUpTests: XCTestCase {
         let store = RecordStore(
             container: container, defaults: defaults, operations: operations, lockURL: lockURL, followUpDelay: .milliseconds(1),
         )
-        XCTAssertNotNil(store.save(message("/last")))
+        XCTAssertNotNil(store.saveAndWait(message("/last"), isPausing: true))
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Record>()), 101 - ProxyRecorder.maxPrunedPerSave)
         // Would never return if the lock was kept until every record is gone.
         XCTAssertEqual(try SharedStoreLock.withLock(lockURL: lockURL) { passes.withLock { $0 } }, 1)
+        store.writer.queue.resume()
 
         try await wait { try context.fetchCount(FetchDescriptor<Record>()) == 5 }
         XCTAssertEqual(try newestPath(in: context), "/last")
@@ -74,29 +76,32 @@ public final class RetentionFollowUpTests: XCTestCase {
     /// Records of older versions have no size yet, and only a few of them are measured in one pass.
     func testLegacyRecordsAreMeasuredAndPrunedWithoutAnotherExchange() async throws {
         let (defaults, container) = try (makeDefaults(), makeContainer())
-        let context = container.mainContext
+        var context: ModelContext { container.makeContext() }
         let unlimited = RecordStore(container: container, defaults: defaults)
         for index in 0 ..< 20 {
-            XCTAssertNotNil(unlimited.save(message("/\(index)", size: 10_000)))
+            XCTAssertNotNil(unlimited.saveAndWait(message("/\(index)", size: 10_000)))
         }
-        for record in try context.fetch(FetchDescriptor<Record>()) {
+        let legacy = container.makeContext()
+        for record in try legacy.fetch(FetchDescriptor<Record>()) {
             record.storedByteCount = 0
         }
-        try context.save()
+        try legacy.save()
 
         // Far more than one pass measures, so the first one cannot know that the limit is exceeded.
         let limit = 100_000
         let store = RecordStore(container: container, defaults: defaults, maxTotalBytes: limit, followUpDelay: .milliseconds(1))
-        XCTAssertNotNil(store.save(message("/last", size: 10_000)))
+        XCTAssertNotNil(store.saveAndWait(message("/last", size: 10_000), isPausing: true))
         XCTAssertEqual(try unmeasuredCount(in: context), 16)
         XCTAssertLessThan(try ProxyRecorder.totalRecordedBytes(in: context), limit)
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Record>()), 21)
+        store.writer.queue.resume()
 
         try await wait {
             try unmeasuredCount(in: context) == 0 && ProxyRecorder.totalRecordedBytes(in: context) <= limit
         }
         // The sizes that count are the real ones, and no more was deleted than the limit and its headroom require.
-        let records = try context.fetch(FetchDescriptor<Record>())
+        let current = container.makeContext()
+        let records = try current.fetch(FetchDescriptor<Record>())
         let bytes = records.reduce(0) { $0 + $1.request.storedByteCount + $1.response.storedByteCount }
         XCTAssertLessThanOrEqual(bytes, limit)
         XCTAssertGreaterThan(bytes, limit / 2)
@@ -117,8 +122,9 @@ public final class RetentionFollowUpTests: XCTestCase {
             return true
         }
         let store = RecordStore(container: container, defaults: defaults, operations: operations, followUpDelay: .milliseconds(1))
-        XCTAssertNotNil(store.save(message("/")))
+        XCTAssertNotNil(store.saveAndWait(message("/"), isPausing: true))
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
+        store.writer.queue.resume()
         try await wait { ProxyRecorder.lastRecordingError(in: defaults) == "retention_failed" }
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(passes.withLock { $0 }, 2)

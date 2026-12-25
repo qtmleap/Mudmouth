@@ -86,7 +86,7 @@ public final class SharedStoreLockTests: XCTestCase {
         defer { close(descriptor) }
 
         let start = ContinuousClock.now
-        XCTAssertNil(stores.tunnel.save(message("/lost")))
+        XCTAssertNil(stores.tunnel.saveAndWait(message("/lost")))
         let elapsed = start.duration(to: .now)
         XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(100))
         XCTAssertLessThan(elapsed, .seconds(2))
@@ -95,7 +95,7 @@ public final class SharedStoreLockTests: XCTestCase {
 
         // Nothing of the lost exchange is left behind to be saved with the next one.
         XCTAssertEqual(flock(descriptor, LOCK_UN), 0)
-        XCTAssertNotNil(stores.tunnel.save(message("/next")))
+        XCTAssertNotNil(stores.tunnel.saveAndWait(message("/next")))
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: stores.defaults))
         try assertConsistent(at: stores.url, paths: ["/next"])
     }
@@ -110,11 +110,11 @@ public final class SharedStoreLockTests: XCTestCase {
             }
         }
         let stores = try makeStores(operations: operations, lockTimeout: 0.1)
-        XCTAssertNotNil(stores.tunnel.save(message("/first")))
+        XCTAssertNotNil(stores.tunnel.saveAndWait(message("/first"), isPausing: true))
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: stores.defaults))
-        // The follow-up is on the main actor too, so it cannot start before this test suspends.
         let descriptor = try takeLock(at: stores.lockURL)
         defer { close(descriptor) }
+        stores.tunnel.writer.queue.resume()
 
         let start = ContinuousClock.now
         while ProxyRecorder.lastRecordingError(in: stores.defaults) == nil, start.duration(to: .now) < .seconds(5) {
@@ -126,7 +126,7 @@ public final class SharedStoreLockTests: XCTestCase {
 
         // The host is still known to be over its limit, so the next exchange continues.
         XCTAssertEqual(flock(descriptor, LOCK_UN), 0)
-        XCTAssertNotNil(stores.tunnel.save(message("/other", host: "other.example.com")))
+        XCTAssertNotNil(stores.tunnel.saveAndWait(message("/other", host: "other.example.com")))
         XCTAssertEqual(passes.withLock { $0 }, 3)
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: stores.defaults))
     }
@@ -159,7 +159,7 @@ public final class SharedStoreLockTests: XCTestCase {
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let container = try ModelContainer.open(at: directory.appendingPathComponent("Mudmouth.sqlite"))
-        XCTAssertNil(RecordStore(container: container, defaults: defaults, lockURL: lockURL).save(message("/lost")))
+        XCTAssertNil(RecordStore(container: container, defaults: defaults, lockURL: lockURL).saveAndWait(message("/lost")))
         XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "save_failed")
         XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<Record>()), 0)
     }
@@ -168,12 +168,12 @@ public final class SharedStoreLockTests: XCTestCase {
     func testSavingContinuesAfterAnotherContainerDeletedTheHistory() throws {
         let stores = try makeStores()
         for index in 0 ..< 3 {
-            XCTAssertNotNil(stores.tunnel.save(message("/\(index)")))
+            XCTAssertNotNil(stores.tunnel.saveAndWait(message("/\(index)")))
         }
         // Only a part of the host's records, then all of them together with their group.
         for (batch, expected) in [(2, ["/2", "/partial"]), (10, ["/all"])] {
             XCTAssertGreaterThan(try Self.deleteOldest(batch, in: stores.app, lockURL: stores.lockURL), 0)
-            XCTAssertNotNil(stores.tunnel.save(message(expected.last ?? "")))
+            XCTAssertNotNil(stores.tunnel.saveAndWait(message(expected.last ?? "")))
             try assertConsistent(at: stores.url, paths: expected)
         }
     }
@@ -193,7 +193,7 @@ public final class SharedStoreLockTests: XCTestCase {
         }
         var failures = 0
         for index in 0 ..< 150 {
-            if stores.tunnel.save(message("/\(index)", host: "\(index % 3).example.com", size: 4_000)) == nil {
+            if stores.tunnel.saveAndWait(message("/\(index)", host: "\(index % 3).example.com", size: 4_000)) == nil {
                 failures += 1
             }
             await Task.yield()
@@ -202,7 +202,7 @@ public final class SharedStoreLockTests: XCTestCase {
         let deleted = try await deleter.value
         XCTAssertEqual(failures, 0)
         XCTAssertGreaterThan(deleted, 0)
-        XCTAssertNotNil(stores.tunnel.save(message("/last")))
+        XCTAssertNotNil(stores.tunnel.saveAndWait(message("/last")))
         try assertConsistent(at: stores.url)
     }
 

@@ -107,7 +107,7 @@ public final class ModelContainerTests: XCTestCase {
         XCTAssertEqual(record.cachedStatusPhrase, "OK")
         XCTAssertEqual(try ProxyRecorder.totalRecordedBytes(in: context), expected)
         // New captures join the migrated history.
-        XCTAssertNotNil(RecordStore(container: container, defaults: .init()).save(.init(
+        XCTAssertNotNil(RecordStore(container: container, defaults: .init()).saveAndWait(.init(
             request: .init(head: .init(version: .http1_1, method: .GET, uri: "/new", headers: ["Host": "example.com"])),
             response: .init(head: .init(version: .http1_1, status: .ok)),
         )))

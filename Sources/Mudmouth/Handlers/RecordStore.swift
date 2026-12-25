@@ -9,33 +9,44 @@ import Foundation
 import SwiftData
 
 /// Writes captured exchanges and keeps the history within its limits. Shared by every connection of one tunnel run.
-@MainActor
-final class RecordStore {
+///
+/// Everything that touches the history runs on the queue of `writer`, because it may block for as long as another process
+/// holds the lock. The main actor, which stops the tunnel and watches the consent, must never wait for that.
+final class RecordStore: @unchecked Sendable {
     /// The steps whose failure must be handled, replaceable so tests can fail them.
     struct Operations: Sendable {
-        var findGroup: @MainActor (String, ModelContext) throws -> RecordGroup? = { host, context in
+        var findGroup: @Sendable (String, ModelContext) throws -> RecordGroup? = { host, context in
             try context.fetch(FetchDescriptor<RecordGroup>(predicate: #Predicate { $0.host == host })).first
         }
 
-        var save: @MainActor (ModelContext) throws -> Void = { try $0.save() }
+        var save: @Sendable (ModelContext) throws -> Void = { try $0.save() }
 
         /// Returns whether the host is still over its limit afterwards.
-        var pruneHost: @MainActor (String, ModelContext) throws -> Bool = { host, context in
+        var pruneHost: @Sendable (String, ModelContext) throws -> Bool = { host, context in
             try ProxyRecorder.pruneHistory(forHost: host, in: context)
         }
     }
 
-    nonisolated let container: ModelContainer
-    /// `UserDefaults` is documented as thread-safe but is not annotated `Sendable`.
-    private nonisolated(unsafe) let defaults: UserDefaults
+    static let defaultLockTimeout: TimeInterval = 5.0
+
+    let container: ModelContainer
+    let writer: HistoryWriter
+    /// `UserDefaults` is documented as thread-safe.
+    private let defaults: UserDefaults
     private let operations: Operations
     private let maxTotalBytes: Int
     private let lockURL: URL?
-    /// Seconds to wait for the lock. The wait blocks the main actor, which stopping the tunnel needs as well, so it must end
-    /// even when the holder of the lock never finishes.
+    /// Seconds to wait for the lock. The exchanges that wait meanwhile use up the recording budget, so it must end even
+    /// when the holder of the lock never finishes.
     private let lockTimeout: TimeInterval
+    /// How long the lock is not waited for again after that took too long. Otherwise every queued exchange would wait
+    /// for the full timeout, one after the other.
+    private let contentionCooldown: Duration
     private let followUpDelay: Duration
-    private var followUp: Task<Void, Never>?
+
+    // Only accessed on the queue of the writer.
+    private var cooldownEnd: ContinuousClock.Instant?
+    private var isFollowUpScheduled = false
     /// Not reduced by deletions made elsewhere (host limit, the app), so it is recounted before pruning.
     private var estimatedBytes: Int?
     private var hasUnmeasuredRecords = true
@@ -43,17 +54,20 @@ final class RecordStore {
     /// an exchange of another host cannot hide the failure.
     private var unprunedHosts: Set<String> = []
 
-    nonisolated init(
+    init(
         container: ModelContainer,
         defaults: UserDefaults = CaptureAuthorization.defaults,
         maxTotalBytes: Int = ProxyRecorder.maxTotalRecordedBytes,
         operations: Operations = .init(),
         lockURL: URL? = nil,
-        lockTimeout: TimeInterval = 5.0,
+        lockTimeout: TimeInterval = defaultLockTimeout,
+        contentionCooldown: Duration = .seconds(2),
         followUpDelay: Duration = .milliseconds(50),
     ) {
+        self.contentionCooldown = contentionCooldown
         self.followUpDelay = followUpDelay
         self.container = container
+        writer = .shared(for: container)
         self.defaults = defaults
         self.maxTotalBytes = maxTotalBytes
         self.operations = operations
@@ -62,27 +76,45 @@ final class RecordStore {
     }
 
     /// `nil` when the history cannot be opened: the tunnel then forwards traffic without recording it.
-    nonisolated static func shared(
+    static func shared(
         defaults: UserDefaults = CaptureAuthorization.defaults,
+        lockURL: URL? = nil,
+        lockTimeout: TimeInterval = defaultLockTimeout,
         open: () throws -> ModelContainer = ModelContainer.openShared,
     ) -> RecordStore? {
         do {
-            return try RecordStore(container: open(), defaults: defaults)
+            return try RecordStore(container: open(), defaults: defaults, lockURL: lockURL, lockTimeout: lockTimeout)
         } catch {
             ProxyRecorder.setRecordingError(.storeUnavailable, in: defaults)
             return nil
         }
     }
 
-    /// Saves one exchange and returns its record ID, or `nil` after flagging why it was not recorded. An exchange is lost
-    /// when the lock stays taken for longer than `lockTimeout`.
-    func save(_ message: HTTP.MessageContainer) -> UUID? {
+    /// Saves one exchange after the ones enqueued before, without blocking the caller. `completion` runs on the queue.
+    func enqueue(
+        _ message: HTTP.MessageContainer,
+        isCounted: Bool = false,
+        isConsentGranted: @escaping @Sendable () -> Bool,
+        completion: @escaping @Sendable (UUID?) -> Void,
+    ) {
+        let notifier = HistoryChangeNotifier.shared
+        writer.queue.async { [self] in
+            HistoryChangeNotifier.$shared.withValue(notifier) {
+                completion(save(message, isCounted: isCounted, isConsentGranted: isConsentGranted))
+            }
+        }
+    }
+
+    /// Saves one exchange and returns its record ID, or `nil` after flagging and counting the loss. An exchange is lost
+    /// when the lock stays taken for longer than `lockTimeout`. Without consent nothing is saved, which is not a loss.
+    private func save(_ message: HTTP.MessageContainer, isCounted: Bool, isConsentGranted: () -> Bool) -> UUID? {
+        guard isConsentGranted() else { return nil }
         let host = message.request.host
         let bytes = message.request.storedByteCount + message.response.storedByteCount
         do {
             // Covers pruning too: the app may be deleting the same oldest records.
-            let saved = try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) {
-                saveLocked(message).map { id in
+            let saved = try withStoreLock {
+                try saveLocked(message, isConsentGranted: isConsentGranted).map { id in
                     unprunedHosts.insert(host)
                     return (id: id, retention: enforceLimits(adding: bytes))
                 }
@@ -99,21 +131,48 @@ final class RecordStore {
             HistoryChangeNotifier.shared.historyDidChange()
             return id
         } catch {
-            ProxyRecorder.setRecordingError(.saveFailed, in: defaults)
+            // An exchange that must not be recorded any more is not a loss, however the attempt ended.
+            if isConsentGranted() {
+                let reason = (error as? SaveFailure)?.reason ?? .saveFailed
+                ProxyRecorder.flagLostExchange(reason, isCounted: isCounted, in: defaults)
+            }
             return nil
         }
     }
 
-    private func saveLocked(_ message: HTTP.MessageContainer) -> UUID? {
-        let context = container.mainContext
+    /// Waits for the lock of the history, but only looks once whether it is free while the last wait is known to have
+    /// been in vain.
+    private func withStoreLock<T>(_ body: () throws -> T) throws -> T {
+        let isCoolingDown = cooldownEnd.map { ContinuousClock.now < $0 } ?? false
+        do {
+            return try SharedStoreLock.withLock(lockURL: lockURL, timeout: isCoolingDown ? 0 : lockTimeout) {
+                cooldownEnd = nil
+                return try body()
+            }
+        } catch SharedStoreLockError.lockTimeout {
+            // Not extended by the attempts made meanwhile, so the lock is waited for again at some point.
+            if !isCoolingDown {
+                cooldownEnd = .now + contentionCooldown
+            }
+            throw SharedStoreLockError.lockTimeout
+        }
+    }
+
+    private struct SaveFailure: Error {
+        let reason: ProxyRecorder.RecordingError
+    }
+
+    /// Returns `nil` without saving anything when the consent was withdrawn while waiting for the lock or since.
+    private func saveLocked(_ message: HTTP.MessageContainer, isConsentGranted: () -> Bool) throws -> UUID? {
+        guard isConsentGranted() else { return nil }
+        let context = writer.context
         let host = message.request.host
         let group: RecordGroup?
         do {
             group = try operations.findGroup(host, context)
         } catch {
             // Not the same as a missing group: inserting one now could duplicate or replace the existing history.
-            ProxyRecorder.setRecordingError(.fetchFailed, in: defaults)
-            return nil
+            throw SaveFailure(reason: .fetchFailed)
         }
         let record = Record(container: message)
         let id = record.id
@@ -123,13 +182,17 @@ final class RecordStore {
         } else {
             context.insert(RecordGroup(host: host, records: [record]))
         }
+        // The app erases the history after a withdrawal, so nothing may be added to it from then on.
+        guard isConsentGranted() else {
+            context.rollback()
+            return nil
+        }
         do {
             try operations.save(context)
         } catch {
             // Otherwise the rejected objects stay pending and fail every later save as well.
             context.rollback()
-            ProxyRecorder.setRecordingError(.saveFailed, in: defaults)
-            return nil
+            throw SaveFailure(reason: .saveFailed)
         }
         return id
     }
@@ -170,19 +233,27 @@ final class RecordStore {
     /// the app is not kept waiting. This ends, because more is only expected after a pass that deleted or measured something.
     /// A pass that fails or cannot get the lock in time also ends it, and the next exchange tries again.
     private func scheduleFollowUp() {
-        guard followUp == nil else { return }
-        followUp = Task { [weak self, followUpDelay] in
-            repeat {
-                try? await Task.sleep(for: followUpDelay)
-            } while self?.runFollowUp() == true
-            self?.followUp = nil
+        guard !isFollowUpScheduled else { return }
+        isFollowUpScheduled = true
+        let notifier = HistoryChangeNotifier.shared
+        writer.queue.asyncAfter(deadline: .now() + (followUpDelay / .seconds(1))) { [weak self] in
+            HistoryChangeNotifier.$shared.withValue(notifier) {
+                self?.continueFollowUp()
+            }
+        }
+    }
+
+    private func continueFollowUp() {
+        isFollowUpScheduled = false
+        if runFollowUp() {
+            scheduleFollowUp()
         }
     }
 
     /// Returns whether another pass is needed.
     private func runFollowUp() -> Bool {
         do {
-            let retention = try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) { enforceLimits(adding: 0) }
+            let retention = try withStoreLock { enforceLimits(adding: 0) }
             if retention.isFailed {
                 ProxyRecorder.setRecordingError(.retentionFailed, in: defaults)
             }
@@ -197,7 +268,7 @@ final class RecordStore {
     /// Runs one step, or rolls it back and returns `nil` when it fails. It must use the context the records were saved with:
     /// SwiftData aborts the process when a context still knows a group that another context of the same container deleted.
     private func prune(_ step: (ModelContext) throws -> Bool) -> Bool? {
-        let context = container.mainContext
+        let context = writer.context
         do {
             return try step(context)
         } catch {

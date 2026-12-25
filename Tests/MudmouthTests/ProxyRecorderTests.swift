@@ -162,7 +162,7 @@ public final class ProxyRecorderTests: XCTestCase {
 
     func testFailedSaveIsRolledBackFlaggedAndDoesNotPoisonTheNextOne() throws {
         let defaults = try makeDefaults()
-        let shouldFail = Toggle()
+        let shouldFail = TestFlag(false)
         var operations = RecordStore.Operations()
         operations.save = { context in
             if shouldFail.isOn {
@@ -171,21 +171,21 @@ public final class ProxyRecorderTests: XCTestCase {
             try context.save()
         }
         let store = try makeStore(defaults: defaults, operations: operations)
-        let context = store.container.mainContext
+        var context: ModelContext { store.container.makeContext() }
 
-        XCTAssertNotNil(store.save(message("/1")))
+        XCTAssertNotNil(store.saveAndWait(message("/1")))
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
 
         shouldFail.isOn = true
         // Once into the existing group and once with a new one.
-        XCTAssertNil(store.save(message("/lost")))
-        XCTAssertNil(store.save(message("/lost", host: "other.example.com")))
-        XCTAssertFalse(context.hasChanges)
+        XCTAssertNil(store.saveAndWait(message("/lost")))
+        XCTAssertNil(store.saveAndWait(message("/lost", host: "other.example.com")))
+        XCTAssertFalse(store.hasPendingChanges)
         XCTAssertEqual(ProxyRecorder.recordingErrorKey, "mudmouth.recording.lastError")
         XCTAssertEqual(defaults.string(forKey: ProxyRecorder.recordingErrorKey), "save_failed")
 
         shouldFail.isOn = false
-        XCTAssertNotNil(store.save(message("/2")))
+        XCTAssertNotNil(store.saveAndWait(message("/2")))
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
         XCTAssertEqual(try paths(in: context), ["/1", "/2"])
         XCTAssertEqual(try context.fetch(FetchDescriptor<RecordGroup>()).map(\.records.count), [2])
@@ -196,14 +196,14 @@ public final class ProxyRecorderTests: XCTestCase {
     func testFailedGroupLookupIsNotTreatedAsAMissingGroup() throws {
         let defaults = try makeDefaults()
         let container = try makeContainer()
-        XCTAssertNotNil(RecordStore(container: container, defaults: defaults).save(message("/1")))
+        XCTAssertNotNil(RecordStore(container: container, defaults: defaults).saveAndWait(message("/1")))
 
         var operations = RecordStore.Operations()
         operations.findGroup = { _, _ in throw Failure.expected }
         let failing = RecordStore(container: container, defaults: defaults, operations: operations)
-        XCTAssertNil(failing.save(message("/lost")))
+        XCTAssertNil(failing.saveAndWait(message("/lost")))
         XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "fetch_failed")
-        XCTAssertFalse(container.mainContext.hasChanges)
+        XCTAssertFalse(failing.hasPendingChanges)
         XCTAssertEqual(try paths(in: container.mainContext), ["/1"])
 
         ProxyRecorder.clearRecordingError(in: defaults)
@@ -215,14 +215,14 @@ public final class ProxyRecorderTests: XCTestCase {
     func testTotalLimitDeletesTheOldestRecordsAcrossHosts() throws {
         XCTAssertEqual(ProxyRecorder.maxTotalRecordedBytes, 268_435_456)
         let store = try makeStore(maxTotalBytes: 40_000)
-        let context = store.container.mainContext
-        XCTAssertNotNil(store.save(message("/old", host: "old.example.com", size: 10_000)))
+        var context: ModelContext { store.container.makeContext() }
+        XCTAssertNotNil(store.saveAndWait(message("/old", host: "old.example.com", size: 10_000)))
         for index in 0 ..< 3 {
-            XCTAssertNotNil(store.save(message("/\(index)", size: 9_000)))
+            XCTAssertNotNil(store.saveAndWait(message("/\(index)", size: 9_000)))
         }
         XCTAssertEqual(try paths(in: context), ["/old", "/0", "/1", "/2"])
 
-        XCTAssertNotNil(store.save(message("/3", size: 9_000)))
+        XCTAssertNotNil(store.saveAndWait(message("/3", size: 9_000)))
         XCTAssertLessThanOrEqual(try ProxyRecorder.totalRecordedBytes(in: context), 35_000)
         XCTAssertEqual(try paths(in: context), ["/1", "/2", "/3"])
         // The host that lost everything is gone too, and no message is left behind.
@@ -234,9 +234,9 @@ public final class ProxyRecorderTests: XCTestCase {
     func testPruneOldestIsBoundedPerCall() throws {
         let store = try makeStore()
         for index in 0 ..< 5 {
-            XCTAssertNotNil(store.save(message("/\(index)", size: 100)))
+            XCTAssertNotNil(store.saveAndWait(message("/\(index)", size: 100)))
         }
-        let context = store.container.mainContext
+        var context: ModelContext { store.container.makeContext() }
         let freed = try ProxyRecorder.pruneOldest(freeing: .max, batch: 2, in: context)
         XCTAssertEqual(freed.records, 2)
         XCTAssertGreaterThan(freed.bytes, 200)
@@ -244,11 +244,6 @@ public final class ProxyRecorderTests: XCTestCase {
     }
 
     // MARK: - Helpers
-
-    @MainActor
-    private final class Toggle {
-        var isOn = false
-    }
 
     /// A shared store that fails to open until it is made available, and a clock that only moves on request.
     private final class Opener: Sendable {

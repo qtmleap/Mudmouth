@@ -98,12 +98,14 @@ public final class RecordingBudgetTests: XCTestCase {
         }, 0)
     }
 
-    /// Nothing can be saved while the main actor is blocked here, so everything that is saved later was held at once.
+    /// Nothing can be saved while the queue is suspended, so everything that is saved later was held at once.
     func testConcurrentConnectionsNeverHoldMoreThanTheBudget() async throws {
         let maxBytes = 200_000
         let rig = try makeRig(maxBytes: maxBytes)
         let (budget, makeRecorder) = (rig.stores.budget, rig.makeRecorder)
         let host = host
+        let queue = try XCTUnwrap(rig.stores.storeOrFlag()).writer.queue
+        queue.suspend()
         DispatchQueue.concurrentPerform(iterations: 8) { connection in
             let recorder = makeRecorder()
             for index in 0 ..< 3 {
@@ -123,6 +125,7 @@ public final class RecordingBudgetTests: XCTestCase {
             }
         }
         let held = budget.retainedBytes
+        queue.resume()
         XCTAssertGreaterThan(held, maxBytes / 2)
         try await wait { budget.pendingExchanges == 0 }
         let records = try rig.records()

@@ -29,16 +29,20 @@ public final class RecordingHealthTests: XCTestCase {
         // The limit is shared, although every connection has its own recorder.
         let recorders = (0 ..< 2).map { _ in ProxyRecorder(options: [option(host)], stores: stores) { true } }
         XCTAssertEqual(RecordingBudget.maxExchanges, 32)
-        // Nothing is saved until this test suspends.
+        // Nothing is saved until the queue is resumed.
+        let queue = try XCTUnwrap(stores.storeOrFlag()).writer.queue
+        queue.suspend()
         for index in 0 ..< 32 {
             exchange("/\(index)", with: recorders[index % 2])
         }
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
         exchange("/dropped", with: recorders[0])
         XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "recording_overloaded")
+        queue.resume()
 
         // Saving the ones that were already waiting must not hide the loss.
-        try await wait { try self.paths(in: container).count == 32 }
+        try await wait { stores.budget.pendingExchanges == 0 }
+        XCTAssertEqual(try paths(in: container).count, 32)
         XCTAssertFalse(try paths(in: container).contains("/dropped"))
         XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "recording_overloaded")
 
@@ -51,7 +55,7 @@ public final class RecordingHealthTests: XCTestCase {
         let (defaults, container) = try (makeDefaults(), makeContainer())
         let failures = try makeFailureLog()
         let budget = RecordingBudget(maxExchanges: 1)
-        let consent = Flag()
+        let consent = TestFlag(true)
         let stores = RecordStoreProvider(defaults: defaults, open: { container }, budget: budget, failures: failures)
         let recorder = ProxyRecorder(options: [option(host)], stores: stores) { consent.isOn }
         let loop = EmbeddedEventLoop()
@@ -67,9 +71,12 @@ public final class RecordingHealthTests: XCTestCase {
         consent.isOn = false
         written.succeed(())
         consent.isOn = true
+        let queue = try XCTUnwrap(stores.storeOrFlag()).writer.queue
+        queue.suspend()
         exchange("/revoked", with: recorder)
         consent.isOn = false
         XCTAssertEqual(budget.pendingExchanges, 1)
+        queue.resume()
         try await wait { budget.pendingExchanges == 0 }
         XCTAssertEqual(budget.retainedBytes, 0)
         consent.isOn = true
@@ -83,12 +90,12 @@ public final class RecordingHealthTests: XCTestCase {
 
     func testFailedPruningIsReportedUntilItSucceeds() throws {
         let (defaults, container) = try (makeDefaults(), makeContainer())
-        let isFailing = Flag()
-        var prunedHosts: Set<String> = []
+        let isFailing = TestFlag(true)
+        let prunedHosts = OSAllocatedUnfairLock(initialState: Set<String>())
         var operations = RecordStore.Operations()
         operations.pruneHost = { [host] pruned, _ in
             guard pruned == host, isFailing.isOn else {
-                prunedHosts.insert(pruned)
+                prunedHosts.withLock { _ = $0.insert(pruned) }
                 return false
             }
             throw Failure.expected
@@ -98,31 +105,30 @@ public final class RecordingHealthTests: XCTestCase {
         // The exchange itself is recorded, and an earlier error is replaced rather than cleared.
         ProxyRecorder.setRecordingError(.saveFailed, in: defaults)
         for path in ["/1", "/2"] {
-            XCTAssertNotNil(store.save(message(path)))
+            XCTAssertNotNil(store.saveAndWait(message(path)))
             XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "retention_failed")
-            XCTAssertFalse(container.mainContext.hasChanges)
+            XCTAssertFalse(store.hasPendingChanges)
             XCTAssertEqual(try ModelContext(container).fetchCount(FetchDescriptor<HTTP.Request>()), Int(path.dropFirst()))
         }
         // The limits of another host and of the whole history still apply, but do not hide the failure.
-        XCTAssertNotNil(store.save(message("/3", host: "other.example.com", size: 19_000)))
+        XCTAssertNotNil(store.saveAndWait(message("/3", host: "other.example.com", size: 19_000)))
         XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "retention_failed")
-        XCTAssertEqual(prunedHosts, ["other.example.com"])
-        XCTAssertNotNil(store.save(message("/large", host: "other.example.com", size: 10_000)))
+        XCTAssertEqual(prunedHosts.withLock { $0 }, ["other.example.com"])
+        XCTAssertNotNil(store.saveAndWait(message("/large", host: "other.example.com", size: 10_000)))
         XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "retention_failed")
         XCTAssertEqual(try paths(in: container), ["/large"])
 
         isFailing.isOn = false
-        XCTAssertNotNil(store.save(message("/4", host: "other.example.com")))
+        XCTAssertNotNil(store.saveAndWait(message("/4", host: "other.example.com")))
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
     }
 
     /// Uses the real deletions with a failing save, because rolling those back can abort the process.
-    func testFailedDeletionIsRolledBackAndRetried() async throws {
+    func testFailedDeletionIsRolledBackAndRetried() throws {
         for failsOnGroup in [false, true] {
             let (defaults, container) = try (makeDefaults(), makeContainer())
-            let context = container.mainContext
-            let isFailing = Flag()
-            isFailing.isOn = false
+            var context: ModelContext { container.makeContext() }
+            let isFailing = TestFlag(false)
             var operations = RecordStore.Operations()
             operations.save = { context in
                 if isFailing.isOn, context.deletedModelsArray.contains(where: { ($0 is RecordGroup) == failsOnGroup }) {
@@ -131,22 +137,19 @@ public final class RecordingHealthTests: XCTestCase {
                 try context.save()
             }
             let first = RecordStore(container: container, defaults: defaults, maxTotalBytes: 20_000, operations: operations)
-            XCTAssertNotNil(first.save(message("/old", host: "old.example.com", size: 9_000)))
-            XCTAssertNotNil(first.save(message("/1", size: 9_000)))
+            XCTAssertNotNil(first.saveAndWait(message("/old", host: "old.example.com", size: 9_000)))
+            XCTAssertNotNil(first.saveAndWait(message("/1", size: 9_000)))
             isFailing.isOn = true
-            XCTAssertNotNil(first.save(message("/2", size: 9_000)))
+            XCTAssertNotNil(first.saveAndWait(message("/2", size: 9_000)))
             XCTAssertEqual(ProxyRecorder.lastRecordingError(in: defaults), "retention_failed")
-            XCTAssertFalse(context.hasChanges)
+            XCTAssertFalse(first.hasPendingChanges)
             // Without its record, only the empty group is left to be deleted.
             XCTAssertEqual(try paths(in: container), failsOnGroup ? ["/2"] : ["/old", "/1", "/2"])
             XCTAssertEqual(try context.fetchCount(FetchDescriptor<HTTP.Request>()), failsOnGroup ? 1 : 3)
-            // SwiftData processes the changes of the main context at the end of the run loop.
-            try await Task.sleep(for: .milliseconds(50))
 
             isFailing.isOn = false
-            XCTAssertNotNil(first.save(message("/3", size: 9_000)))
+            XCTAssertNotNil(first.saveAndWait(message("/3", size: 9_000)))
             XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
-            try await Task.sleep(for: .milliseconds(50))
             XCTAssertLessThanOrEqual(try ProxyRecorder.totalRecordedBytes(in: context), 20_000)
             XCTAssertEqual(try paths(in: container).last, "/3")
             XCTAssertEqual(try context.fetchCount(FetchDescriptor<HTTP.Response>()), try paths(in: container).count)
@@ -208,11 +211,6 @@ public final class RecordingHealthTests: XCTestCase {
     }
 
     // MARK: - Helpers
-
-    /// Only used on the main thread.
-    private final class Flag: @unchecked Sendable {
-        var isOn = true
-    }
 
     /// Failures are announced on their own queue.
     private final class Counter: Sendable {
@@ -277,7 +275,7 @@ public final class RecordingHealthTests: XCTestCase {
     }
 
     private func paths(in container: ModelContainer) throws -> [String] {
-        try container.mainContext.fetch(FetchDescriptor<Record>(sortBy: [SortDescriptor(\.capturedAt)])).map(\.path)
+        try container.makeContext().fetch(FetchDescriptor<Record>(sortBy: [SortDescriptor(\.capturedAt)])).map(\.path)
     }
 
     private func makeContainer() throws -> ModelContainer {

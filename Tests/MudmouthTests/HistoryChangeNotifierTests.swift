@@ -59,19 +59,24 @@ public final class HistoryChangeNotifierTests: XCTestCase {
         let failing = RecordStore(container: container, defaults: defaults, operations: operations, lockURL: lockURL)
 
         let probe = Probe()
-        HistoryChangeNotifier.$shared.withValue(probe.makeNotifier()) {
-            func posts(after change: () -> Void) -> Int {
+        try HistoryChangeNotifier.$shared.withValue(probe.makeNotifier()) {
+            func posts(after change: () -> Void) throws -> Int {
                 probe.advance(by: HistoryChangeNotifier.interval)
                 let before = probe.posts
                 change()
+                while !probe.delays.isEmpty {
+                    probe.advance(by: HistoryChangeNotifier.interval)
+                    try probe.runScheduled()
+                }
                 return probe.posts - before
             }
-            XCTAssertEqual(posts { XCTAssertNotNil(store.save(message())) }, 1)
-            XCTAssertEqual(posts { XCTAssertNil(failing.save(message())) }, 1)
-            // The same reason again is not a change.
-            XCTAssertEqual(posts { XCTAssertNil(failing.save(message())) }, 0)
-            XCTAssertEqual(posts { ProxyRecorder.clearRecordingError(in: defaults) }, 1)
-            XCTAssertEqual(posts { ProxyRecorder.clearRecordingError(in: defaults) }, 0)
+            XCTAssertEqual(try posts { XCTAssertNotNil(store.saveAndWait(message())) }, 1)
+            // One for the count of the lost exchanges and one for the reason.
+            XCTAssertEqual(try posts { XCTAssertNil(failing.saveAndWait(message())) }, 2)
+            // The same reason again is not a change, but one more exchange was lost.
+            XCTAssertEqual(try posts { XCTAssertNil(failing.saveAndWait(message())) }, 1)
+            XCTAssertEqual(try posts { ProxyRecorder.clearRecordingError(in: defaults) }, 1)
+            XCTAssertEqual(try posts { ProxyRecorder.clearRecordingError(in: defaults) }, 0)
         }
     }
 

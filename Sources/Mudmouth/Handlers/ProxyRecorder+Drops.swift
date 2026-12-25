@@ -8,7 +8,8 @@
 import Foundation
 import os
 
-/// Exchanges that were not recorded, or only in part, because too much was waiting to be saved.
+/// Exchanges that were not recorded, or only in part: too much was waiting to be saved, or the history could not be
+/// opened, read or written.
 public struct DroppedExchangeSummary: Sendable, Equatable {
     /// Only the ones since the last `ProxyRecorder.acknowledgeDroppedExchanges()`.
     public let count: Int
@@ -22,7 +23,7 @@ public struct DroppedExchangeSummary: Sendable, Equatable {
 }
 
 public extension ProxyRecorder {
-    /// Unlike `lastRecordingError()`, a drop stays visible here after later exchanges were recorded.
+    /// Unlike `lastRecordingError()`, which only tells whether recording works right now, a drop stays visible here after later exchanges were recorded.
     static func droppedExchangeSummary() -> DroppedExchangeSummary {
         droppedExchangeSummary(in: CaptureAuthorization.defaults)
     }

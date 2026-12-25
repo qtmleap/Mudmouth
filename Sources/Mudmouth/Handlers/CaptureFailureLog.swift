@@ -18,8 +18,8 @@ struct CaptureFailureLog: Sendable {
     }
 
     static let maxFailures = 50
-    /// Seconds a clear waits for the other process, which may be suspended or stuck while it holds the lock.
-    static let clearTimeout: TimeInterval = 5
+    /// Seconds a change waits for the other process, which may be suspended or stuck while it holds the lock.
+    static let lockTimeout: TimeInterval = 5.0
     static let shared: CaptureFailureLog = .init(findSharedDirectory: SharedStoreLock.findSharedDirectory)
 
     private struct Files {
@@ -81,10 +81,11 @@ struct CaptureFailureLog: Sendable {
         return try JSONDecoder().decode(Contents.self, from: data)
     }
 
-    /// Returns `false` without adding anything when the log was cleared after the failure happened.
+    /// Returns `false` without adding anything when the log was cleared after the failure happened. Throws
+    /// `SharedStoreLockError.lockTimeout` without adding it when the lock stays taken.
     func append(_ failure: CaptureFailure) throws -> Bool {
         let files = try findFiles()
-        return try SharedStoreLock.withLock(lockURL: files.lockURL) {
+        return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: Self.lockTimeout) {
             var contents: Contents
             do {
                 contents = try read(from: files.fileURL)
@@ -104,7 +105,7 @@ struct CaptureFailureLog: Sendable {
 
     /// Returns whether there was anything to erase, which includes a file that is damaged or cannot be read. The time is
     /// written either way. Throws `SharedStoreLockError.lockTimeout` without erasing anything when the lock stays taken.
-    func clear(timeout: TimeInterval = clearTimeout) throws -> Bool {
+    func clear(timeout: TimeInterval = lockTimeout) throws -> Bool {
         let files = try findFiles()
         return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: timeout) {
             let contents = try? read(from: files.fileURL)

@@ -55,7 +55,7 @@ extension ProxyRecorder {
     }
 
     static func clearRecentFailures(
-        in log: CaptureFailureLog, defaults: UserDefaults, timeout: TimeInterval = CaptureFailureLog.clearTimeout,
+        in log: CaptureFailureLog, defaults: UserDefaults, timeout: TimeInterval = CaptureFailureLog.lockTimeout,
     ) throws {
         let isLegacyErased = defaults.object(forKey: legacyFailuresKey) != nil
         defaults.removeObject(forKey: legacyFailuresKey)

@@ -8,7 +8,7 @@
 import os
 
 /// Limits what is held in memory for recording, from the first byte of an exchange until it was saved or given up.
-/// Saving runs on the main actor while traffic keeps arriving on the event loop, so without a limit many large bodies
+/// Saving runs on a queue of its own while traffic keeps arriving on the event loop, so without a limit many large bodies
 /// or a slow store would exhaust the small memory limit of the tunnel.
 final class RecordingBudget: Sendable {
     /// Finished exchanges that wait to be saved. Unfinished ones are only limited by their bytes.

@@ -120,10 +120,7 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     }
 
     private func dropExchange(isCounted: Bool = false) {
-        if !isCounted {
-            Self.addDroppedExchange(in: stores.defaults)
-        }
-        Self.setRecordingError(.overloaded, in: stores.defaults)
+        Self.flagLostExchange(.overloaded, isCounted: isCounted, in: stores.defaults)
     }
 
     public func responseEnd() {
@@ -170,22 +167,25 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
 
     private func persist(_ pending: PendingRecord) {
         let (message, reservation) = (pending.message, pending.reservation)
-        guard isConsentGranted(), let option = captureOption(for: message.request.host), let store = stores.storeOrFlag() else {
+        guard isConsentGranted(), let option = captureOption(for: message.request.host),
+              let store = stores.storeOrFlag(isCounted: pending.isIncomplete)
+        else {
             reservation.release()
             return
         }
-        Task { @MainActor [isConsentGranted, stores] in
-            let recordID = isConsentGranted() ? store.save(message)?.uuidString : nil
+        // Read now, because the messages belong to the context of the store once they are saved.
+        let requestPath = message.request.path
+        store.enqueue(message, isCounted: pending.isIncomplete, isConsentGranted: isConsentGranted) { [isConsentGranted, stores] recordID in
             reservation.release()
             // Saving cleared the error, but this exchange was already waiting when a later one was dropped.
             if stores.budget.hasRefused(since: reservation), Self.lastRecordingError(in: stores.defaults) == nil {
                 Self.setRecordingError(.overloaded, in: stores.defaults)
             }
             guard let recordID, isConsentGranted(), option.notify,
-                  let path = URL(string: message.request.path)?.path,
+                  let path = URL(string: requestPath)?.path,
                   option.targets(keyPath: \.notify).contains(path) else { return }
             // A separate task, so that the bodies are not kept in memory until the notification was added.
-            Task { await Self.notify(recordID: recordID, isConsentGranted: isConsentGranted) }
+            Task { await Self.notify(recordID: recordID.uuidString, isConsentGranted: isConsentGranted) }
         }
     }
 
@@ -243,6 +243,16 @@ extension ProxyRecorder {
             defaults.set(error.rawValue, forKey: recordingErrorKey)
             HistoryChangeNotifier.shared.historyDidChange()
         }
+    }
+
+    /// Reports an exchange that was not recorded. The error is gone after the next one that is recorded, which can happen
+    /// before anyone saw it, so the loss is counted as well.
+    /// - Parameter isCounted: The exchange was counted before.
+    static func flagLostExchange(_ error: RecordingError, isCounted: Bool = false, in defaults: UserDefaults) {
+        if !isCounted {
+            addDroppedExchange(in: defaults)
+        }
+        setRecordingError(error, in: defaults)
     }
 
     static func clearRecordingError(in defaults: UserDefaults) {
