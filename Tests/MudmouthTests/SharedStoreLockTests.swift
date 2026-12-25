@@ -46,6 +46,32 @@ public final class SharedStoreLockTests: XCTestCase {
         XCTAssertEqual(try SharedStoreLock.withLock(lockURL: lockURL) { 42 }, 42)
     }
 
+    func testWaitingForATakenLockTimesOut() throws {
+        let lockURL = try makeDirectory().appendingPathComponent("test.lock")
+        let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        defer { close(descriptor) }
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+
+        for timeout in [0.1, 0, -1] {
+            let start = ProcessInfo.processInfo.systemUptime
+            XCTAssertThrowsError(
+                try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout) { XCTFail("Must not run") },
+            ) { error in
+                XCTAssertEqual(error as? SharedStoreLockError, .lockTimeout)
+                XCTAssertNotEqual(error.localizedDescription, "ERROR_SHARED_STORE_LOCK_TIMEOUT")
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            XCTAssertGreaterThanOrEqual(elapsed, max(0, timeout))
+            XCTAssertLessThan(elapsed, 2)
+        }
+
+        // Released while another caller is already waiting.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { flock(descriptor, LOCK_UN) }
+        XCTAssertEqual(try SharedStoreLock.withLock(lockURL: lockURL, timeout: 10) { 42 }, 42)
+        XCTAssertEqual(try SharedStoreLock.withLock(lockURL: lockURL, timeout: 0) { 42 }, 42)
+    }
+
     func testTheDefaultLockIsNeverSubstituted() throws {
         XCTAssertThrowsError(try SharedStoreLock.defaultURL { nil }) { error in
             XCTAssertEqual(error as? SharedStoreLockError, .sharedContainerUnavailable)

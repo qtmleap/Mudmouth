@@ -23,7 +23,8 @@ public extension ProxyRecorder {
     }
 
     /// Erases the failures for the app and the packet tunnel. Throws when they may still be there, which includes
-    /// `SharedStoreLockError.sharedContainerUnavailable`.
+    /// `SharedStoreLockError.sharedContainerUnavailable`, and `SharedStoreLockError.lockTimeout` when the other process
+    /// did not release the lock within 5 seconds. The calling thread is blocked meanwhile.
     static func clearRecentFailures() throws {
         try clearRecentFailures(in: .shared, defaults: CaptureAuthorization.defaults)
     }
@@ -53,10 +54,12 @@ extension ProxyRecorder {
         }
     }
 
-    static func clearRecentFailures(in log: CaptureFailureLog, defaults: UserDefaults) throws {
+    static func clearRecentFailures(
+        in log: CaptureFailureLog, defaults: UserDefaults, timeout: TimeInterval = CaptureFailureLog.clearTimeout,
+    ) throws {
         let isLegacyErased = defaults.object(forKey: legacyFailuresKey) != nil
         defaults.removeObject(forKey: legacyFailuresKey)
-        if try log.clear() || isLegacyErased {
+        if try log.clear(timeout: timeout) || isLegacyErased {
             HistoryChangeNotifier.shared.historyDidChange()
         }
     }

@@ -24,6 +24,10 @@ public final class ConnectHandlerTests: XCTestCase {
         }
     }
 
+    func testUpstreamConnectionsRequireTLS12ByDefault() {
+        XCTAssertEqual(HTTPProxyUpstream().tlsConfiguration.minimumTLSVersion, .tlsv12)
+    }
+
     func testClientReceivesTheMappedStatus() async throws {
         let timedOut = HTTPProxyUpstream(address: { _, _ in throw ChannelError.connectTimeout(.seconds(1)) })
         let refused = try await HTTPProxyUpstream(address: Self.closedPort())

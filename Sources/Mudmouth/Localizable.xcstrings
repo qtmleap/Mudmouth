@@ -1658,6 +1658,22 @@
         }
       }
     },
+    "ERROR_SHARED_STORE_LOCK_TIMEOUT" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The shared storage is in use by another process. Please try again."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共有ストレージは別のプロセスが使用中です。もう一度お試しください。"
+          }
+        }
+      }
+    },
     "ERROR_VPN_NOT_SET_UP" : {
       "localizations" : {
         "en" : {

@@ -132,7 +132,8 @@ final class RecordStore {
         /// A limit could not be applied. The new record is already saved, so this is not a lost exchange: it is reported
         /// separately and retried with the next one.
         var isFailed = false
-        /// A limit is still exceeded after deleting as much as one pass may.
+        /// A limit is still exceeded after deleting as much as one pass may, or it is unknown whether it is, because
+        /// records of older versions are not measured yet.
         var hasMore = false
     }
 
@@ -160,7 +161,7 @@ final class RecordStore {
     }
 
     /// Continues until every limit is met, even if no further exchange arrives. The lock is free between two passes, so
-    /// the app is not kept waiting. This ends, because more is only expected after a pass that deleted something.
+    /// the app is not kept waiting. This ends, because more is only expected after a pass that deleted or measured something.
     private func scheduleFollowUp() {
         guard followUp == nil else { return }
         followUp = Task { [weak self, followUpDelay] in
@@ -198,7 +199,7 @@ final class RecordStore {
         }
     }
 
-    /// Returns whether the history is still over its limit afterwards.
+    /// Returns whether the history is still over its limit afterwards, or may be because not every record is measured yet.
     private func enforceTotalLimit(adding bytes: Int, in context: ModelContext) throws -> Bool {
         var added = bytes
         if hasUnmeasuredRecords {
@@ -208,16 +209,16 @@ final class RecordStore {
         }
         let estimate = try estimatedBytes.map { $0 + added } ?? ProxyRecorder.totalRecordedBytes(in: context)
         estimatedBytes = estimate
-        guard estimate > maxTotalBytes else { return false }
+        guard estimate > maxTotalBytes else { return hasUnmeasuredRecords }
         let total = try ProxyRecorder.totalRecordedBytes(in: context)
         guard total > maxTotalBytes else {
             estimatedBytes = total
-            return false
+            return hasUnmeasuredRecords
         }
         // Leave some headroom, so a full history is not recounted for every exchange.
         let target = maxTotalBytes - maxTotalBytes / 8
         let freed = try ProxyRecorder.pruneOldest(freeing: total - target, in: context, save: operations.save)
         estimatedBytes = total - freed.bytes
-        return freed.records > 0 && total - freed.bytes > maxTotalBytes
+        return hasUnmeasuredRecords || (freed.records > 0 && total - freed.bytes > maxTotalBytes)
     }
 }

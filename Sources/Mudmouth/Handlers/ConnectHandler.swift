@@ -20,11 +20,18 @@ import SwiftyLogger
 struct HTTPProxyUpstream: Sendable {
     init(
         address: (@Sendable (String, Int) throws -> SocketAddress)? = nil,
-        tlsConfiguration: TLSConfiguration = .makeClientConfiguration(),
+        tlsConfiguration: TLSConfiguration = defaultTLSConfiguration,
     ) {
         self.address = address
         self.tlsConfiguration = tlsConfiguration
     }
+
+    /// NIOSSL would still negotiate TLS 1.0 and 1.1 by default.
+    static let defaultTLSConfiguration: TLSConfiguration = {
+        var configuration = TLSConfiguration.makeClientConfiguration()
+        configuration.minimumTLSVersion = .tlsv12
+        return configuration
+    }()
 
     let address: (@Sendable (String, Int) throws -> SocketAddress)?
     let tlsConfiguration: TLSConfiguration

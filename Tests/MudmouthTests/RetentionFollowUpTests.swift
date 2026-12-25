@@ -71,6 +71,39 @@ public final class RetentionFollowUpTests: XCTestCase {
         XCTAssertEqual(passes.withLock { $0 }, 3)
     }
 
+    /// Records of older versions have no size yet, and only a few of them are measured in one pass.
+    func testLegacyRecordsAreMeasuredAndPrunedWithoutAnotherExchange() async throws {
+        let (defaults, container) = try (makeDefaults(), makeContainer())
+        let context = container.mainContext
+        let unlimited = RecordStore(container: container, defaults: defaults)
+        for index in 0 ..< 20 {
+            XCTAssertNotNil(unlimited.save(message("/\(index)", size: 10_000)))
+        }
+        for record in try context.fetch(FetchDescriptor<Record>()) {
+            record.storedByteCount = 0
+        }
+        try context.save()
+
+        // Far more than one pass measures, so the first one cannot know that the limit is exceeded.
+        let limit = 100_000
+        let store = RecordStore(container: container, defaults: defaults, maxTotalBytes: limit, followUpDelay: .milliseconds(1))
+        XCTAssertNotNil(store.save(message("/last", size: 10_000)))
+        XCTAssertEqual(try unmeasuredCount(in: context), 16)
+        XCTAssertLessThan(try ProxyRecorder.totalRecordedBytes(in: context), limit)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Record>()), 21)
+
+        try await wait {
+            try unmeasuredCount(in: context) == 0 && ProxyRecorder.totalRecordedBytes(in: context) <= limit
+        }
+        // The sizes that count are the real ones, and no more was deleted than the limit and its headroom require.
+        let records = try context.fetch(FetchDescriptor<Record>())
+        let bytes = records.reduce(0) { $0 + $1.request.storedByteCount + $1.response.storedByteCount }
+        XCTAssertLessThanOrEqual(bytes, limit)
+        XCTAssertGreaterThan(bytes, limit / 2)
+        XCTAssertEqual(try newestPath(in: context), "/last")
+        XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
+    }
+
     func testAFailingFollowUpStopsAndIsReported() async throws {
         let (defaults, container) = try (makeDefaults(), makeContainer())
         let passes = OSAllocatedUnfairLock(initialState: 0)
@@ -98,6 +131,10 @@ public final class RetentionFollowUpTests: XCTestCase {
         response.add(ByteBuffer(repeating: 0x61, count: size))
         let head = HTTPRequestHead(version: .http1_1, method: .GET, uri: path, headers: ["Host": "example.com"])
         return .init(request: .init(head: head), response: response)
+    }
+
+    private func unmeasuredCount(in context: ModelContext) throws -> Int {
+        try context.fetchCount(FetchDescriptor<Record>(predicate: #Predicate { $0.storedByteCount == 0 }))
     }
 
     private func newestPath(in context: ModelContext) throws -> String? {

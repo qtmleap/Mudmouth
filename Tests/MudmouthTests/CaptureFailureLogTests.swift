@@ -147,6 +147,19 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertEqual(ProxyRecorder.recentFailures(in: missing), [])
     }
 
+    func testClearGivesUpWhileTheLockStaysTaken() throws {
+        let directory = try makeDirectory()
+        let log = CaptureFailureLog(directory: directory)
+        XCTAssertTrue(try log.append(failure("/kept")))
+        try SharedStoreLock.withLock(lockURL: directory.appendingPathComponent("mudmouth-failures.lock")) {
+            XCTAssertThrowsError(try ProxyRecorder.clearRecentFailures(in: log, defaults: makeDefaults(), timeout: 0.05)) { error in
+                XCTAssertEqual(error as? SharedStoreLockError, .lockTimeout)
+            }
+        }
+        XCTAssertEqual(try log.read().failures.map(\.host), ["/kept"])
+        XCTAssertTrue(try log.clear())
+    }
+
     func testClearAlsoErasesTheFailuresOfEarlierVersions() throws {
         let defaults = try makeDefaults()
         defaults.set(Data("[]".utf8), forKey: "mudmouth.recording.recentFailures")
