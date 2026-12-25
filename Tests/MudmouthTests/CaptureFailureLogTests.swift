@@ -26,8 +26,8 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertFalse(try log.clear())
         XCTAssertTrue(try FileManager.default.fileExists(atPath: log.fileURL.path))
         XCTAssertEqual(try ProxyRecorder.loadRecentFailures(in: log), [])
-        // The second one was written by earlier versions.
-        for empty in ["{}", #"{"clearGeneration":3,"failures":[]}"#] {
+        // The last one was written by earlier versions.
+        for empty in ["{}", #"{"clearGeneration":3,"failures":[]}"#, #"{"clearedAt":788400000,"failures":[]}"#] {
             try Data(empty.utf8).write(to: log.fileURL)
             XCTAssertEqual(try ProxyRecorder.loadRecentFailures(in: log), [], empty)
         }
@@ -79,18 +79,18 @@ public final class CaptureFailureLogTests: XCTestCase {
         let (tunnel, app) = (CaptureFailureLog(directory: directory), CaptureFailureLog(directory: directory))
         XCTAssertTrue(try tunnel.append(failure("/before")))
         // The tunnel already noticed the next failure when the app erases the log.
-        let spanning = failure("/spanning")
+        let spanning = try pending("/spanning", in: tunnel)
         XCTAssertTrue(try app.clear())
-        XCTAssertFalse(try tunnel.append(spanning))
+        XCTAssertFalse(try tunnel.append([spanning]))
         XCTAssertEqual(try tunnel.read().failures, [])
 
-        let next = failure("/next")
+        let next = try pending("/next", in: tunnel)
         XCTAssertTrue(try tunnel.append(failure("/after")))
         XCTAssertEqual(try app.read().failures.map(\.host), ["/after"])
         // Clearing an empty log counts too: a failure may be on its way.
         XCTAssertTrue(try app.clear())
         XCTAssertFalse(try app.clear())
-        XCTAssertFalse(try tunnel.append(next))
+        XCTAssertFalse(try tunnel.append([next]))
     }
 
     func testAFailureQueuedBeforeAClearIsNotAddedAfterIt() throws {
@@ -107,29 +107,62 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertEqual(try log.read().failures.map(\.host), ["/later"])
     }
 
-    func testFailuresAreAddedAfterTheClockWasSetBack() throws {
+    func testAClearedFailureStaysErasedAfterTheClockWasSetBack() throws {
         let directory = try makeDirectory()
-        XCTAssertFalse(try CaptureFailureLog(directory: directory) { .init(timeIntervalSinceNow: 3_600) }.clear())
-        XCTAssertTrue(try CaptureFailureLog(directory: directory).append(failure("/")))
+        let (tunnel, app) = (CaptureFailureLog(directory: directory), CaptureFailureLog(directory: directory))
+        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        ProxyRecorder.failuresQueue.suspend()
+        ProxyRecorder.addFailure(failure("/cleared", at: clock), in: tunnel)
+        let isCleared = Result { try app.clear() }
+        clock.addTimeInterval(-86_400)
+        // Older than the erased one by its date, but it happened after the clear.
+        ProxyRecorder.addFailure(failure("/new", at: clock), in: tunnel)
+        ProxyRecorder.failuresQueue.resume()
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertFalse(try isCleared.get())
+        XCTAssertTrue(tunnel.pending.isEmpty)
+        XCTAssertEqual(try app.read().failures, try tunnel.read().failures)
+        XCTAssertEqual(try app.read().failures.map(\.host), ["/new"])
+        XCTAssertEqual(try app.read().failures.map(\.date), [clock])
+    }
+
+    /// The same for a failure that could not be written at first, whose retry must not count as a new failure.
+    func testARetriedFailureStaysErasedAfterTheClockWasSetBack() throws {
+        let directory = try makeDirectory()
+        var tunnel = CaptureFailureLog(directory: directory)
+        tunnel.appendTimeout = 0
+        tunnel.contentionCooldown = .milliseconds(300)
+        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        let descriptor = try takeLock(in: directory)
+        ProxyRecorder.addFailure(failure("/cleared", at: clock), in: tunnel)
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertEqual(tunnel.pending.count, 1)
+        close(descriptor)
+
+        XCTAssertFalse(try CaptureFailureLog(directory: directory).clear())
+        clock.addTimeInterval(-86_400)
+        ProxyRecorder.addFailure(failure("/new", at: clock), in: tunnel)
+        waitUntil { tunnel.pending.isEmpty }
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertEqual(try tunnel.read().failures.map(\.host), ["/new"])
     }
 
     func testConcurrentAppendsNeverBringBackErasedFailures() throws {
         let directory = try makeDirectory()
         let app = CaptureFailureLog(directory: directory)
-        for _ in 1 ... 10 {
+        for round in 1 ... 10 {
             // Noticed before the clear of this round, so all must be gone whether or not they were added in time.
-            let failures = (0 ..< 24).map { failure("\($0)") }
+            let failures = try (0 ..< 24).map { try pending("\($0)", in: app) }
             DispatchQueue.concurrentPerform(iterations: failures.count) { index in
                 // Every caller has its own log, so only the lock file orders them.
                 let log = CaptureFailureLog(directory: directory)
                 if index == 12 {
                     _ = try? log.clear()
                 } else {
-                    _ = try? log.append(failures[index])
+                    _ = try? log.append([failures[index]])
                 }
             }
-            XCTAssertEqual(try app.read().failures, [])
-            XCTAssertNotNil(try app.read().clearedAt)
+            XCTAssertEqual(try app.read(), .init(clearGeneration: round))
         }
     }
 
@@ -270,7 +303,7 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertEqual(try real.read().failures.map(\.host), ["/real", "/added"])
         try ProxyRecorder.clearRecentFailures(in: log, defaults: defaults)
         XCTAssertEqual(try real.read().failures, [])
-        XCTAssertNotNil(try real.read().clearedAt)
+        XCTAssertEqual(try real.clearGeneration(), 1)
 
         // A success is not kept either.
         found.withLock { $0 = nil }
@@ -300,8 +333,13 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertTrue(condition(), line: line)
     }
 
-    private func failure(_ host: String) -> CaptureFailure {
-        .init(host: host, reason: "aborted")
+    private func failure(_ host: String, at date: Date = .init()) -> CaptureFailure {
+        .init(host: host, reason: "aborted", date: date)
+    }
+
+    /// A failure that happens now, but is written later.
+    private func pending(_ host: String, in log: CaptureFailureLog) throws -> PendingFailure {
+        try .init(failure: failure(host), clearGeneration: log.clearGeneration())
     }
 
     private func makeDefaults() throws -> UserDefaults {

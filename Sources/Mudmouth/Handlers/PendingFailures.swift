@@ -7,11 +7,19 @@
 
 import os
 
+/// A failure that is not written yet.
+struct PendingFailure: Sendable {
+    let failure: CaptureFailure
+    /// How often the log had been cleared when the failure happened. Kept however often writing it is tried again.
+    let clearGeneration: Int
+}
+
 /// The failures of one log that are not written yet. At most as many as the log can hold: older ones would not be kept
 /// anyway. At most one flush is scheduled or running, however many failures arrive meanwhile.
 final class PendingFailures: Sendable {
     private struct State {
-        var failures: [CaptureFailure] = []
+        var failures: [PendingFailure] = []
+        var clearGeneration = 0
         var isFlushing = false
     }
 
@@ -21,16 +29,20 @@ final class PendingFailures: Sendable {
     var isEmpty: Bool { state.withLock { $0.failures.isEmpty } }
 
     /// Never waits for the lock of the log or the disk. Returns whether the caller has to schedule a flush.
-    func add(_ failure: CaptureFailure) -> Bool {
+    /// - Parameter clearGeneration: `nil` when it cannot be read. The last known one is used then, or 0 for a log that was
+    ///   never cleared: a clear that went unnoticed must cover the failure, even if it might have happened afterwards.
+    func add(_ failure: CaptureFailure, clearGeneration: Int?) -> Bool {
         state.withLock { state in
-            state.failures = (state.failures + [failure]).suffix(CaptureFailureLog.maxFailures)
+            state.clearGeneration = clearGeneration ?? state.clearGeneration
+            let added = PendingFailure(failure: failure, clearGeneration: state.clearGeneration)
+            state.failures = (state.failures + [added]).suffix(CaptureFailureLog.maxFailures)
             defer { state.isFlushing = true }
             return !state.isFlushing
         }
     }
 
     /// Hands everything over to the flush, or ends it and returns `nil` when nothing is left.
-    func take() -> [CaptureFailure]? {
+    func take() -> [PendingFailure]? {
         state.withLock { state in
             guard !state.failures.isEmpty else {
                 state.isFlushing = false
@@ -43,7 +55,7 @@ final class PendingFailures: Sendable {
 
     /// Returns what could not be written, which is older than what arrived since.
     /// - Parameter isRetrying: Whether the flush continues later. Otherwise the next failure schedules another one.
-    func putBack(_ failures: [CaptureFailure], isRetrying: Bool) {
+    func putBack(_ failures: [PendingFailure], isRetrying: Bool) {
         state.withLock { state in
             state.failures = (failures + state.failures).suffix(CaptureFailureLog.maxFailures)
             state.isFlushing = isRetrying

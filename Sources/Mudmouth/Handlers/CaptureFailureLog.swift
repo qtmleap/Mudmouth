@@ -9,12 +9,20 @@ import Foundation
 
 /// The latest failures in a file shared by the app and the packet tunnel. Every change happens under a lock of its own,
 /// so an update of one process never brings back what the other one erased.
+///
+/// Clears are counted in a marker file of their own. A failure carries the count from when it happened, so one that is
+/// written late is told apart from a new one whatever the clock says, also after the log itself was damaged.
 struct CaptureFailureLog: Sendable {
     struct Contents: Codable, Equatable {
-        /// When the log was last erased. A failure that happened before is not added after it.
-        /// Optional, because the files of earlier versions do not have it.
-        var clearedAt: Date?
+        /// The clears before the failures were written. Failures from before the latest clear are not there any more.
+        /// 0 for the files of earlier versions, which may not have it.
+        var clearGeneration = 0
         var failures: [CaptureFailure] = []
+    }
+
+    /// The content of the marker file.
+    private struct ClearMarker: Codable {
+        let clearGeneration: Int
     }
 
     static let maxFailures = 50
@@ -26,6 +34,9 @@ struct CaptureFailureLog: Sendable {
         let fileURL: URL
         /// Not the lock of the history, which is held while records are saved and deleted.
         let lockURL: URL
+
+        /// Small, because it is read on the event loop. Never deleted: the count must not start over.
+        var markerURL: URL { fileURL.appendingPathExtension("cleared") }
 
         init(fileURL: URL, lockURL: URL) {
             self.fileURL = fileURL
@@ -41,7 +52,6 @@ struct CaptureFailureLog: Sendable {
     }
 
     private let findFiles: @Sendable () throws -> Files
-    private let now: @Sendable () -> Date
     /// Shared by every copy of this log.
     let pending = PendingFailures()
     /// Seconds an append waits for the lock.
@@ -54,30 +64,30 @@ struct CaptureFailureLog: Sendable {
         get throws { try findFiles().fileURL }
     }
 
-    init(fileURL: URL, lockURL: URL, now: @escaping @Sendable () -> Date = { .init() }) {
+    init(fileURL: URL, lockURL: URL) {
         findFiles = { .init(fileURL: fileURL, lockURL: lockURL) }
-        self.now = now
     }
 
-    init(directory: URL, now: @escaping @Sendable () -> Date = { .init() }) {
+    init(directory: URL) {
         findFiles = { .init(directory: directory) }
-        self.now = now
     }
 
     /// Looks the directory up for every operation, which throws `SharedStoreLockError.sharedContainerUnavailable` as long
     /// as there is none.
-    init(findSharedDirectory: @escaping @Sendable () -> URL?, now: @escaping @Sendable () -> Date = { .init() }) {
+    init(findSharedDirectory: @escaping @Sendable () -> URL?) {
         findFiles = { try .init(directory: SharedStoreLock.sharedDirectory(findDirectory: findSharedDirectory)) }
-        self.now = now
     }
 
     /// Empty only when nothing was written yet or everything was erased. Throws when the file cannot be read, and a
     /// `DecodingError` when it is damaged. Needs no lock: the file is only ever replaced as a whole.
     func read() throws -> Contents {
-        try read(from: fileURL)
+        let files = try findFiles()
+        let contents = try decode(files.fileURL)
+        // Read last, so that a clear in between is noticed.
+        return try contents.after(clearGeneration: generation(in: files))
     }
 
-    private func read(from fileURL: URL) throws -> Contents {
+    private func decode(_ fileURL: URL) throws -> Contents {
         let data: Data
         do {
             data = try Data(contentsOf: fileURL)
@@ -87,27 +97,42 @@ struct CaptureFailureLog: Sendable {
         return try JSONDecoder().decode(Contents.self, from: data)
     }
 
+    /// How often the log was cleared, by either process. Takes no lock and reads only the marker file, so this is quick
+    /// enough for an event loop. Throws when it cannot be read.
+    func clearGeneration() throws -> Int {
+        try generation(in: findFiles())
+    }
+
+    private func generation(in files: Files) throws -> Int {
+        do {
+            return try JSONDecoder().decode(ClearMarker.self, from: Data(contentsOf: files.markerURL)).clearGeneration
+        } catch CocoaError.fileReadNoSuchFile {
+            return 0
+        } catch is DecodingError {
+            // The next clear still counts on from the log.
+            return 0
+        }
+    }
+
+    /// Adds a failure that happened just now.
     func append(_ failure: CaptureFailure) throws -> Bool {
-        try append([failure])
+        try append([.init(failure: failure, clearGeneration: clearGeneration())])
     }
 
     /// Adds the failures, oldest first, except for those that happened before the log was cleared. Returns whether any was
     /// added. Throws `SharedStoreLockError.lockTimeout` without adding any when the lock stays taken.
-    func append(_ failures: [CaptureFailure]) throws -> Bool {
+    func append(_ failures: [PendingFailure]) throws -> Bool {
         let files = try findFiles()
         return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: appendTimeout) {
+            let generation = try generation(in: files)
             var contents: Contents
             do {
-                contents = try read(from: files.fileURL)
+                contents = try decode(files.fileURL).after(clearGeneration: generation)
             } catch is DecodingError {
                 // A damaged file has nothing left to keep. One that cannot be read may have, so it is not replaced.
-                contents = .init()
+                contents = .init(clearGeneration: generation)
             }
-            // A clear in the future means that the clock was set back since, so the two dates say nothing.
-            var added = failures
-            if let clearedAt = contents.clearedAt, clearedAt <= now() {
-                added.removeAll { $0.date <= clearedAt }
-            }
+            let added = failures.filter { $0.clearGeneration >= generation }.map(\.failure)
             guard !added.isEmpty else { return false }
             contents.failures = (contents.failures + added).suffix(Self.maxFailures)
             try write(contents, to: files.fileURL)
@@ -115,23 +140,26 @@ struct CaptureFailureLog: Sendable {
         }
     }
 
-    /// Returns whether there was anything to erase, which includes a file that is damaged or cannot be read. The time is
-    /// written either way. Throws `SharedStoreLockError.lockTimeout` without erasing anything when the lock stays taken.
+    /// Returns whether there was anything to erase, which includes a file that is damaged or cannot be read. The clear is
+    /// counted either way. Throws `SharedStoreLockError.lockTimeout` without erasing anything when the lock stays taken.
     func clear(timeout: TimeInterval = lockTimeout) throws -> Bool {
         let files = try findFiles()
         return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: timeout) {
-            let contents = try? read(from: files.fileURL)
+            let contents = try? decode(files.fileURL)
+            let generation = try max(generation(in: files), contents?.clearGeneration ?? 0) + 1
+            // Counted first, so failures that survive an interrupted clear are not read any more.
+            try write(ClearMarker(clearGeneration: generation), to: files.markerURL)
             if contents == nil {
                 // Replacing the file would keep its permissions, and with them the reason why it cannot be read.
                 unlink(files.fileURL.path)
             }
-            try write(.init(clearedAt: now()), to: files.fileURL)
+            try write(Contents(clearGeneration: generation), to: files.fileURL)
             return contents?.failures.isEmpty != true
         }
     }
 
-    private func write(_ contents: Contents, to fileURL: URL) throws {
-        try JSONEncoder().encode(contents)
+    private func write(_ value: some Encodable, to fileURL: URL) throws {
+        try JSONEncoder().encode(value)
             .write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }
@@ -140,7 +168,12 @@ extension CaptureFailureLog.Contents {
     /// An empty object holds no failures. Anything that is present must be intact.
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        clearedAt = try container.decodeIfPresent(Date.self, forKey: .clearedAt)
+        clearGeneration = try container.decodeIfPresent(Int.self, forKey: .clearGeneration) ?? 0
         failures = try container.decodeIfPresent([CaptureFailure].self, forKey: .failures) ?? []
+    }
+
+    /// Empty when the log was cleared since these were written.
+    fileprivate func after(clearGeneration generation: Int) -> Self {
+        clearGeneration < generation ? .init(clearGeneration: generation) : self
     }
 }
