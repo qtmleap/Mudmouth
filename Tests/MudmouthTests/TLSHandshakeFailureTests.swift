@@ -138,7 +138,7 @@ public final class TLSHandshakeFailureTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private struct Identity {
+    struct Identity {
         let serverContext: NIOSSLContext
         let trustingConfiguration: TLSConfiguration
 

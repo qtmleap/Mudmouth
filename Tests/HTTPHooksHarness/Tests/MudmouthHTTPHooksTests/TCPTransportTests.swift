@@ -108,6 +108,16 @@ private final class SocketResponse: ChannelInboundHandler {
     }
 }
 
+private extension Channel {
+    /// The codec of the real proxy, followed by `handlers`.
+    func addHookedHandlers(_ handlers: [ChannelHandler]) -> EventLoopFuture<Void> {
+        eventLoop.makeCompletedFuture {
+            try pipeline.syncOperations.addHookedHTTPServerCodec()
+            try pipeline.syncOperations.addHandlers(handlers)
+        }
+    }
+}
+
 @available(macOS 14, iOS 17, *)
 final class TCPTransportTests: XCTestCase {
     /// Actual TCP + HTTP codecs + paired glue. No CONNECT/TLS claim is made by this plaintext test.
@@ -140,8 +150,7 @@ final class TCPTransportTests: XCTestCase {
                         HTTPRequestEncoder(), ByteToMessageHandler(HTTPResponseDecoder(leftOverBytesStrategy: .dropBytes)), remote,
                     ])
                 }.connect(to: originAddress).flatMap { _ in
-                    downstream.pipeline.addHandlers([
-                        ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .dropBytes)), HTTPResponseEncoder(),
+                    downstream.addHookedHandlers([
                         HTTPHookHandler(authority: HTTPHookAuthority(host: "api.example.com"), processor: processor), local,
                     ])
                 }
@@ -182,15 +191,19 @@ final class TCPTransportTests: XCTestCase {
     }
 }
 
+/// Everything received until the connection is closed. Sends the next one of `followUps` once a response without a body ended.
 private final class SocketRawReply: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
+    typealias OutboundOut = ByteBuffer
     private let completed: EventLoopPromise<Data>
+    private var followUps: [String]
     private var bytes = Data()
     private var finished = false
     private var deadline: Scheduled<Void>?
 
-    init(completed: EventLoopPromise<Data>) {
+    init(completed: EventLoopPromise<Data>, followUps: [String] = []) {
         self.completed = completed
+        self.followUps = followUps
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -202,8 +215,11 @@ private final class SocketRawReply: ChannelInboundHandler {
         }
     }
 
-    func channelRead(context _: ChannelHandlerContext, data: NIOAny) {
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         bytes.append(contentsOf: unwrapInboundIn(data).readableBytesView)
+        if !followUps.isEmpty, bytes.suffix(4) == Data("\r\n\r\n".utf8) {
+            context.writeAndFlush(wrapOutboundOut(ByteBuffer(string: followUps.removeFirst())), promise: nil)
+        }
     }
 
     func channelInactive(context: ChannelHandlerContext) {
@@ -254,8 +270,7 @@ extension TCPTransportTests {
                 let recorder = Recorder()
                 let server = try await ServerBootstrap(group: group).childChannelInitializer { channel in
                     resources.add(channel)
-                    return channel.pipeline.addHandlers([
-                        ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)), HTTPResponseEncoder(),
+                    return channel.addHookedHandlers([
                         HTTPHookHandler(authority: HTTPHookAuthority(host: "api.example.com"), processor: nil), UnsupportedForwardProbe(recorder: recorder),
                     ])
                 }.bind(host: "127.0.0.1", port: 0).get()
@@ -275,7 +290,8 @@ extension TCPTransportTests {
                     let statusLines = text.components(separatedBy: "\r\n").filter { $0.hasPrefix("http/1.1 ") }
                     XCTAssertEqual(statusLines, prior ? ["http/1.1 200 ok", "http/1.1 501 not implemented"] : ["http/1.1 501 not implemented"],
                                    "refusal must follow earlier responses on the actual socket")
-                    XCTAssertTrue(text.contains("content-length: 0\r\n"))
+                    // The response to a CONNECT is framed by the end of the connection alone.
+                    XCTAssertEqual(text.components(separatedBy: "http/1.1 501").last?.contains("content-length: 0\r\n"), !request.hasPrefix("CONNECT"))
                     XCTAssertTrue(text.contains("connection: close\r\n"))
                     XCTAssertEqual(reply.count, text.utf8.count)
                 } catch {
@@ -416,8 +432,7 @@ extension TCPTransportTests {
                         HTTPRequestEncoder(), ByteToMessageHandler(HTTPResponseDecoder(leftOverBytesStrategy: .forwardBytes, informationalResponseStrategy: .forward)), remote,
                     ])
                 }.connect(to: address).flatMap { _ in
-                    downstream.pipeline.addHandlers([
-                        ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)), HTTPResponseEncoder(),
+                    downstream.addHookedHandlers([
                         HTTPHookHandler(authority: HTTPHookAuthority(host: "api.example.com"), processor: processor), local,
                     ])
                 }
@@ -449,19 +464,23 @@ extension TCPTransportTests {
 }
 
 /// Writes raw bytes, because `HTTPResponseEncoder` would add chunked framing to an HTTP/1.1 response without a length.
+/// Answers one request with each response and closes the connection after the last one.
 private final class CloseDelimitedOrigin: ChannelInboundHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = ByteBuffer
-    private let response: String
+    private var responses: [String]
 
-    init(response: String) {
-        self.response = response
+    init(responses: [String]) {
+        self.responses = responses
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        guard case .end = unwrapInboundIn(data) else { return }
+        guard case .end = unwrapInboundIn(data), !responses.isEmpty else { return }
         let channel = context.channel
-        context.writeAndFlush(wrapOutboundOut(ByteBuffer(string: response))).whenComplete { _ in channel.close(promise: nil) }
+        let written = context.writeAndFlush(wrapOutboundOut(ByteBuffer(string: responses.removeFirst())))
+        if responses.isEmpty {
+            written.whenComplete { _ in channel.close(promise: nil) }
+        }
     }
 }
 
@@ -515,19 +534,59 @@ extension TCPTransportTests {
         XCTAssertTrue(reply.hasSuffix("\r\n\r\n\(Fixture.json)"), reply)
     }
 
-    /// Returns everything the client received once the proxy closed the connection; fails when it does not close in time.
     private func closeDelimitedReply(version: String) async throws -> String {
+        let (reply, record) = try await relayedReply(
+            requests: ["GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n"],
+            responses: ["HTTP/\(version) 200 OK\r\nContent-Type: application/json\r\n\r\n\(Fixture.json)"],
+        )
+        XCTAssertEqual(record, ["head 200", "body \(Fixture.json)", "recorded"])
+        return reply
+    }
+
+    func testRealTCPChunkedHeadResponseLeavesTheConnectionUsable() async throws {
+        try await assertHeadThenGet(headResponse: "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n")
+    }
+
+    func testRealTCPUnframedHeadResponseLeavesTheConnectionUsable() async throws {
+        try await assertHeadThenGet(headResponse: "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
+    }
+
+    /// The second request waits for the first response, or follows immediately so that both methods are known before it.
+    private func assertHeadThenGet(headResponse: String) async throws {
+        let requests = ["HEAD", "GET"].map { "\($0) / HTTP/1.1\r\nHost: api.example.com\r\n\r\n" }
+        for requests in [requests, [requests.joined()]] {
+            let (reply, record) = try await relayedReply(
+                requests: requests, responses: [headResponse, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond"],
+            )
+            let inOrder = ["head 200", "recorded", "head 200", "body second", "recorded"]
+            if requests.count > 1 {
+                XCTAssertEqual(record, inOrder)
+            } else {
+                // Responses that arrive together are flushed together, so the first may only be complete after the second.
+                XCTAssertEqual(record.sorted(), inOrder.sorted())
+            }
+            // All of the bytes: the header may announce how a GET would be framed, but no chunk follows it.
+            XCTAssertEqual(
+                reply,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\ntransfer-encoding: chunked\r\n\r\n"
+                    + "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond",
+            )
+        }
+    }
+
+    /// Returns everything the client received once the proxy closed the connection, and what was observed until then. Fails
+    /// when it does not close in time.
+    private func relayedReply(requests: [String], responses: [String]) async throws -> (reply: String, record: [String]) {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         let resources = SocketResources()
         let recorder = Recorder()
         let result: Result<Data, Error>
         do {
             let received = group.next().makePromise(of: Data.self)
-            let response = "HTTP/\(version) 200 OK\r\nContent-Type: application/json\r\n\r\n\(Fixture.json)"
             let origin = try await ServerBootstrap(group: group).childChannelInitializer { channel in
                 resources.add(channel)
                 return channel.pipeline.addHandlers([
-                    ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .dropBytes)), CloseDelimitedOrigin(response: response),
+                    ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .dropBytes)), CloseDelimitedOrigin(responses: responses),
                 ])
             }.bind(host: "127.0.0.1", port: 0).get()
             resources.add(origin)
@@ -541,8 +600,7 @@ extension TCPTransportTests {
                         HTTPRequestEncoder(), ByteToMessageHandler(HTTPResponseDecoder(leftOverBytesStrategy: .forwardBytes, informationalResponseStrategy: .forward)), remote,
                     ])
                 }.connect(to: originAddress).flatMap { _ in
-                    downstream.pipeline.addHandlers([
-                        ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)), HTTPResponseEncoder(),
+                    downstream.addHookedHandlers([
                         HTTPHookHandler(
                             authority: HTTPHookAuthority(host: "api.example.com"), processor: FakeProcessor(recorder: Recorder()),
                             observer: WrittenEndObserver(recorder: recorder),
@@ -554,17 +612,17 @@ extension TCPTransportTests {
             let proxyAddress = try XCTUnwrap(proxy.localAddress)
             let client = try await ClientBootstrap(group: group).channelInitializer { channel in
                 resources.add(channel)
-                return channel.pipeline.addHandler(SocketRawReply(completed: received))
+                return channel.pipeline.addHandler(SocketRawReply(completed: received, followUps: Array(requests.dropFirst())))
             }.connect(to: proxyAddress).get()
-            try await client.writeAndFlush(ByteBuffer(string: "GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n")).get()
+            try await client.writeAndFlush(ByteBuffer(string: requests[0])).get()
             result = try await .success(received.futureResult.get())
         } catch {
             result = .failure(error)
         }
         // Before the cleanup, which would complete a pending exchange as aborted.
-        XCTAssertEqual(recorder.all, ["head 200", "body \(Fixture.json)", "recorded"])
+        let record = recorder.all
         await resources.closeAll()
         await withCheckedContinuation { continuation in group.shutdownGracefully { _ in continuation.resume() } }
-        return try String(decoding: result.get(), as: UTF8.self)
+        return try (String(decoding: result.get(), as: UTF8.self), record)
     }
 }

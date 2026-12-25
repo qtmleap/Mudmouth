@@ -132,9 +132,11 @@ final class LocalHTTPProxy: @unchecked Sendable {
                     guard channels.register(channel, generation: generation) else { return channel.close() }
                     let authority = HTTPHookAuthority()
                     let observer = observerFactory(authority)
-                    return channel.pipeline.addHandlers(
-                        [
+                    return channel.eventLoop.makeCompletedFuture {
+                        let pipeline = channel.pipeline.syncOperations
+                        try pipeline.addHandlers([
                             CaptureConsentHandler(isConsentGranted: isConsentGranted),
+                            // Only for the CONNECT: `ConnectHandler` removes both and must see the bytes that follow it.
                             ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
                             HTTPResponseEncoder(),
                             ConnectHandler(
@@ -146,17 +148,16 @@ final class LocalHTTPProxy: @unchecked Sendable {
                             ),
                             NIOSSLServerHandler(context: serverContext),
                             TLSHandshakeMonitor(peer: .client, authority: authority, observer: observer),
-                            ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
-                            HTTPResponseEncoder(),
-                            HTTPHookHandler(
-                                authority: authority,
-                                processor: processor,
-                                observer: observer,
-                                isConsentGranted: isConsentGranted,
-                                configuration: hooks,
-                            ),
-                        ], position: .last,
-                    )
+                        ])
+                        try pipeline.addHookedHTTPServerCodec()
+                        try pipeline.addHandler(HTTPHookHandler(
+                            authority: authority,
+                            processor: processor,
+                            observer: observer,
+                            isConsentGranted: isConsentGranted,
+                            configuration: hooks,
+                        ))
+                    }
                 }
                 .childChannelOption(ChannelOptions.socket(IPPROTO_TCP, TCP_NODELAY), value: 1)
                 .childChannelOption(ChannelOptions.socket(SOL_SOCKET, SO_REUSEADDR), value: 1)

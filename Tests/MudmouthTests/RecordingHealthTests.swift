@@ -191,14 +191,17 @@ public final class RecordingHealthTests: XCTestCase {
     func testOnlyTheLatestFailuresAreKeptAndChangesAreAnnounced() throws {
         let (defaults, failures) = try (makeDefaults(), makeFailureLog())
         let posts = Counter()
-        // Every change is announced, because the clock moves on by one interval each time.
+        // Every write is announced, because the clock moves on by one interval each time.
         let notifier = HistoryChangeNotifier(post: { posts.increment() }, now: { posts.tick() }, schedule: { _, _ in })
         try HistoryChangeNotifier.$shared.withValue(notifier) {
+            // Failures that arrive before the queue gets to them are written and announced together.
+            ProxyRecorder.failuresQueue.suspend()
             for index in 0 ..< 60 {
                 ProxyRecorder.addFailure(.init(host: "\(index).example.com", reason: "aborted"), in: failures)
             }
+            ProxyRecorder.failuresQueue.resume()
             let stored = storedFailures(in: failures)
-            XCTAssertEqual(posts.count, 60)
+            XCTAssertEqual(posts.count, 1)
             XCTAssertEqual(stored.count, 50)
             XCTAssertEqual(stored.first?.host, "10.example.com")
             XCTAssertEqual(stored.last?.host, "59.example.com")
@@ -206,7 +209,7 @@ public final class RecordingHealthTests: XCTestCase {
 
             try ProxyRecorder.clearRecentFailures(in: failures, defaults: defaults)
             try ProxyRecorder.clearRecentFailures(in: failures, defaults: defaults)
-            XCTAssertEqual(posts.count, 61)
+            XCTAssertEqual(posts.count, 2)
         }
     }
 

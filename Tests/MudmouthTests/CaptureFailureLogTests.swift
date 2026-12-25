@@ -167,6 +167,84 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: "mudmouth.recording.recentFailures"))
     }
 
+    // MARK: - Contention
+
+    func testFailuresDuringProlongedContentionAreBoundedAndWrittenAfterwards() throws {
+        let directory = try makeDirectory()
+        var log = CaptureFailureLog(directory: directory)
+        log.appendTimeout = 0.05
+        log.contentionCooldown = .milliseconds(200)
+        let descriptor = try takeLock(in: directory)
+
+        let start = ContinuousClock.now
+        for index in 0 ..< 70 {
+            ProxyRecorder.addFailure(failure("\(index)"), in: log)
+        }
+        // The first attempt is over. One wait per failure would have taken 3.5 seconds.
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
+        XCTAssertEqual(log.pending.count, 50)
+        // The queue is free during the cooldown, and further failures do not make it wait again.
+        let resumed = ContinuousClock.now
+        for index in 70 ..< 140 {
+            ProxyRecorder.addFailure(failure("\(index)"), in: log)
+        }
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertLessThan(resumed.duration(to: .now), .seconds(1))
+        // Several attempts fail, none of which loses anything.
+        usleep(700_000)
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertEqual(log.pending.count, 50)
+        XCTAssertEqual(try log.read().failures, [])
+
+        close(descriptor)
+        waitUntil { log.pending.isEmpty }
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertEqual(try log.read().failures.map(\.host), (90 ..< 140).map(String.init))
+
+        // Back to normal: nothing waits for a cooldown any more.
+        ProxyRecorder.addFailure(failure("next"), in: log)
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertEqual(try log.read().failures.map(\.host), (91 ..< 140).map(String.init) + ["next"])
+        try ProxyRecorder.clearRecentFailures(in: log, defaults: makeDefaults())
+        XCTAssertEqual(try log.read().failures, [])
+    }
+
+    func testAClearCoversFailuresThatStillWaitForTheCooldown() throws {
+        let directory = try makeDirectory()
+        var log = CaptureFailureLog(directory: directory)
+        log.appendTimeout = 0
+        log.contentionCooldown = .milliseconds(300)
+        let descriptor = try takeLock(in: directory)
+        for index in 0 ..< 70 {
+            ProxyRecorder.addFailure(failure("\(index)"), in: log)
+        }
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertEqual(log.pending.count, 50)
+        close(descriptor)
+        try ProxyRecorder.clearRecentFailures(in: CaptureFailureLog(directory: directory), defaults: makeDefaults())
+        ProxyRecorder.addFailure(failure("/later"), in: log)
+        waitUntil { log.pending.isEmpty }
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertEqual(try log.read().failures.map(\.host), ["/later"])
+    }
+
+    func testFailuresWithoutASharedContainerAreWrittenWithTheNextOne() throws {
+        let directory = try makeDirectory()
+        let found = OSAllocatedUnfairLock<URL?>(initialState: nil)
+        let log = CaptureFailureLog(findSharedDirectory: { found.withLock { $0 } })
+        for index in 0 ..< 60 {
+            ProxyRecorder.addFailure(failure("\(index)"), in: log)
+        }
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertEqual(log.pending.count, 50)
+        found.withLock { $0 = directory }
+        ProxyRecorder.addFailure(failure("60"), in: log)
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertTrue(log.pending.isEmpty)
+        XCTAssertEqual(try log.read().failures.map(\.host), (11 ... 60).map(String.init))
+    }
+
     // MARK: - Shared container
 
     func testAnUnavailableSharedContainerIsReportedUntilItIsFound() throws {
@@ -205,6 +283,21 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertThrowsError(try expression(), line: line) { error in
             XCTAssertEqual(error as? SharedStoreLockError, .sharedContainerUnavailable, line: line)
         }
+    }
+
+    /// Keeps the lock taken, like the other process would, until the returned descriptor is closed.
+    private func takeLock(in directory: URL) throws -> Int32 {
+        let descriptor = open(directory.appendingPathComponent("mudmouth-failures.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        return descriptor
+    }
+
+    private func waitUntil(line: UInt = #line, _ condition: () -> Bool) {
+        for _ in 0 ..< 500 where !condition() {
+            usleep(10_000)
+        }
+        XCTAssertTrue(condition(), line: line)
     }
 
     private func failure(_ host: String) -> CaptureFailure {

@@ -1658,6 +1658,22 @@
         }
       }
     },
+    "ERROR_SHARED_STORE_LOCK_CANCELLED" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The operation was interrupted before the shared storage became available. Please try again."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共有ストレージが使用可能になる前に処理が中断されました。もう一度お試しください。"
+          }
+        }
+      }
+    },
     "ERROR_SHARED_STORE_LOCK_TIMEOUT" : {
       "localizations" : {
         "en" : {

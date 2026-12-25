@@ -45,11 +45,29 @@ extension ProxyRecorder {
     }
 
     /// Never touches the disk on the caller. A clear before the failure is written still covers it, see `CaptureFailureLog`.
+    /// Failures that arrive before the flush ends are written by it, so a taken lock is never waited for once per failure.
     static func addFailure(_ failure: CaptureFailure, in log: CaptureFailureLog) {
+        guard log.pending.add(failure) else { return }
         let notifier = HistoryChangeNotifier.shared
-        failuresQueue.async {
-            if (try? log.append(failure)) == true {
-                notifier.historyDidChange()
+        failuresQueue.async { flushFailures(of: log, notifier: notifier) }
+    }
+
+    private static func flushFailures(of log: CaptureFailureLog, notifier: HistoryChangeNotifier) {
+        while let failures = log.pending.take() {
+            do {
+                if try log.append(failures) {
+                    notifier.historyDidChange()
+                }
+            } catch SharedStoreLockError.lockTimeout {
+                log.pending.putBack(failures, isRetrying: true)
+                failuresQueue.asyncAfter(deadline: .now() + (log.contentionCooldown / .seconds(1))) {
+                    flushFailures(of: log, notifier: notifier)
+                }
+                return
+            } catch {
+                // For example no container or a file that cannot be read. Tried again with the next failure.
+                log.pending.putBack(failures, isRetrying: false)
+                return
             }
         }
     }

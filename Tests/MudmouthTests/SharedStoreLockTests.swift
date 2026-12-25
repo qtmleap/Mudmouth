@@ -80,6 +80,42 @@ public final class SharedStoreLockTests: XCTestCase {
         }
     }
 
+    func testWaitingForATakenLockCanBeCancelled() throws {
+        let lockURL = try makeDirectory().appendingPathComponent("test.lock")
+        for timeout in [10, nil] as [TimeInterval?] {
+            let descriptor = try takeLock(at: lockURL)
+            // Ends the wait if it cannot be cancelled, so the test fails instead of hanging.
+            let release = DispatchWorkItem { flock(descriptor, LOCK_UN) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: release)
+            let cancelledAt = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { cancelledAt.withLock { $0 = .now } }
+            XCTAssertThrowsError(
+                try SharedStoreLock.withLock(
+                    lockURL: lockURL, timeout: timeout, shouldCancel: { cancelledAt.withLock { $0 != nil } },
+                ) { XCTFail("Must not run") },
+            ) { error in
+                XCTAssertEqual(error as? SharedStoreLockError, .cancelled)
+                XCTAssertNotEqual(error.localizedDescription, "ERROR_SHARED_STORE_LOCK_CANCELLED")
+            }
+            let elapsed = try XCTUnwrap(cancelledAt.withLock { $0 }).duration(to: .now)
+            XCTAssertLessThan(elapsed, .milliseconds(200))
+            release.cancel()
+            close(descriptor)
+        }
+    }
+
+    func testNothingRunsWhenAlreadyCancelled() throws {
+        let lockURL = try makeDirectory().appendingPathComponent("test.lock")
+        for timeout in [10, 0, nil] as [TimeInterval?] {
+            XCTAssertThrowsError(
+                try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout, shouldCancel: { true }) { XCTFail("Must not run") },
+            ) { error in
+                XCTAssertEqual(error as? SharedStoreLockError, .cancelled)
+            }
+            XCTAssertEqual(try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout, shouldCancel: { false }) { 42 }, 42)
+        }
+    }
+
     func testSavingGivesUpWhileTheLockStaysTaken() throws {
         let stores = try makeStores(lockTimeout: 0.1)
         let descriptor = try takeLock(at: stores.lockURL)

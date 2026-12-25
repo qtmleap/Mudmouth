@@ -13,6 +13,8 @@ public enum SharedStoreLockError: LocalizedError, Equatable {
     case sharedContainerUnavailable
     /// Another thread or process kept the lock for longer than the caller was willing to wait.
     case lockTimeout
+    /// The caller gave up before the lock was free.
+    case cancelled
 
     public var errorDescription: String? {
         switch self {
@@ -20,6 +22,8 @@ public enum SharedStoreLockError: LocalizedError, Equatable {
                 NSLocalizedString("ERROR_APP_GROUP_UNAVAILABLE", bundle: .module, comment: "")
             case .lockTimeout:
                 NSLocalizedString("ERROR_SHARED_STORE_LOCK_TIMEOUT", bundle: .module, comment: "")
+            case .cancelled:
+                NSLocalizedString("ERROR_SHARED_STORE_LOCK_CANCELLED", bundle: .module, comment: "")
         }
     }
 }
@@ -35,16 +39,23 @@ public enum SharedStoreLock {
     /// `SharedStoreLockError.sharedContainerUnavailable` when the shared store has no container to lock.
     /// - Parameter timeout: Seconds to block the calling thread at most until the lock is free, after which
     ///   `SharedStoreLockError.lockTimeout` is thrown. It does not limit `body`. `nil` waits as long as it takes.
-    public static func withLock<T>(lockURL: URL? = nil, timeout: TimeInterval? = nil, _ body: () throws -> T) throws -> T {
-        try withLock(at: lockURL ?? defaultURL(), timeout: timeout, body)
+    /// - Parameter shouldCancel: Asked on the calling thread before every attempt to take the lock, about every 10
+    ///   milliseconds, even when `timeout` is `nil`. Once it returns `true`, `SharedStoreLockError.cancelled` is thrown, also
+    ///   when the lock is free. It is not asked any more while `body` runs.
+    public static func withLock<T>(
+        lockURL: URL? = nil, timeout: TimeInterval? = nil, shouldCancel: (() -> Bool)? = nil, _ body: () throws -> T,
+    ) throws -> T {
+        try withLock(at: lockURL ?? defaultURL(), timeout: timeout, shouldCancel: shouldCancel, body)
     }
 
-    private static func withLock<T>(at lockURL: URL, timeout: TimeInterval?, _ body: () throws -> T) throws -> T {
+    private static func withLock<T>(
+        at lockURL: URL, timeout: TimeInterval?, shouldCancel: (() -> Bool)?, _ body: () throws -> T,
+    ) throws -> T {
         let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw lastError() }
         defer { close(descriptor) }
-        if let timeout {
-            try acquire(descriptor, timeout: timeout)
+        if timeout != nil || shouldCancel != nil {
+            try acquire(descriptor, timeout: timeout ?? .infinity, shouldCancel: shouldCancel)
         } else {
             while flock(descriptor, LOCK_EX) != 0 {
                 guard errno == EINTR else { throw lastError() }
@@ -54,11 +65,14 @@ public enum SharedStoreLock {
         return try body()
     }
 
-    /// `flock` has no deadline of its own, so a free lock is looked for every 10 milliseconds, and at least once.
-    private static func acquire(_ descriptor: Int32, timeout: TimeInterval) throws {
+    /// `flock` has no deadline of its own and cannot be cancelled, so a free lock is looked for every 10 milliseconds, and
+    /// at least once unless the caller cancelled before.
+    private static func acquire(_ descriptor: Int32, timeout: TimeInterval, shouldCancel: (() -> Bool)?) throws {
         // Not a `Date`, which jumps when the clock is set. Compared in seconds, because a `Duration` cannot be infinite.
         let start = ContinuousClock.now
-        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+        while true {
+            guard shouldCancel?() != true else { throw SharedStoreLockError.cancelled }
+            guard flock(descriptor, LOCK_EX | LOCK_NB) != 0 else { return }
             guard errno == EWOULDBLOCK || errno == EINTR else { throw lastError() }
             guard start.duration(to: .now) / .seconds(1) < timeout else { throw SharedStoreLockError.lockTimeout }
             usleep(10_000)

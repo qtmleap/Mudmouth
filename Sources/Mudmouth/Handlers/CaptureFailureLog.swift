@@ -42,6 +42,12 @@ struct CaptureFailureLog: Sendable {
 
     private let findFiles: @Sendable () throws -> Files
     private let now: @Sendable () -> Date
+    /// Shared by every copy of this log.
+    let pending = PendingFailures()
+    /// Seconds an append waits for the lock.
+    var appendTimeout = Self.lockTimeout
+    /// How long the lock is not waited for again after that took too long.
+    var contentionCooldown: Duration = .seconds(2)
 
     /// Throws `SharedStoreLockError.sharedContainerUnavailable` while the directory of a shared log cannot be found.
     var fileURL: URL {
@@ -81,11 +87,15 @@ struct CaptureFailureLog: Sendable {
         return try JSONDecoder().decode(Contents.self, from: data)
     }
 
-    /// Returns `false` without adding anything when the log was cleared after the failure happened. Throws
-    /// `SharedStoreLockError.lockTimeout` without adding it when the lock stays taken.
     func append(_ failure: CaptureFailure) throws -> Bool {
+        try append([failure])
+    }
+
+    /// Adds the failures, oldest first, except for those that happened before the log was cleared. Returns whether any was
+    /// added. Throws `SharedStoreLockError.lockTimeout` without adding any when the lock stays taken.
+    func append(_ failures: [CaptureFailure]) throws -> Bool {
         let files = try findFiles()
-        return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: Self.lockTimeout) {
+        return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: appendTimeout) {
             var contents: Contents
             do {
                 contents = try read(from: files.fileURL)
@@ -94,10 +104,12 @@ struct CaptureFailureLog: Sendable {
                 contents = .init()
             }
             // A clear in the future means that the clock was set back since, so the two dates say nothing.
-            if let clearedAt = contents.clearedAt, failure.date <= clearedAt, clearedAt <= now() {
-                return false
+            var added = failures
+            if let clearedAt = contents.clearedAt, clearedAt <= now() {
+                added.removeAll { $0.date <= clearedAt }
             }
-            contents.failures = (contents.failures + [failure]).suffix(Self.maxFailures)
+            guard !added.isEmpty else { return false }
+            contents.failures = (contents.failures + added).suffix(Self.maxFailures)
             try write(contents, to: files.fileURL)
             return true
         }
