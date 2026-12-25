@@ -66,7 +66,7 @@ extension ProxyRecorder {
                 }
                 return
             } catch {
-                // For example no container or a file that cannot be read. Tried again with the next failure.
+                // For example no container, a file that cannot be read or a damaged marker. Tried again with the next failure.
                 log.pending.putBack(failures, isRetrying: false)
                 return
             }

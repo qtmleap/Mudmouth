@@ -11,7 +11,8 @@ import Foundation
 /// so an update of one process never brings back what the other one erased.
 ///
 /// Clears are counted in a marker file of their own. A failure carries the count from when it happened, so one that is
-/// written late is told apart from a new one whatever the clock says, also after the log itself was damaged.
+/// written late is told apart from a new one whatever the clock says, also after the log itself was damaged. The log keeps
+/// the count too, for when the marker file is lost. While that one is damaged nothing is read or added until the next clear.
 struct CaptureFailureLog: Sendable {
     struct Contents: Codable, Equatable {
         /// The clears before the failures were written. Failures from before the latest clear are not there any more.
@@ -78,13 +79,13 @@ struct CaptureFailureLog: Sendable {
         findFiles = { try .init(directory: SharedStoreLock.sharedDirectory(findDirectory: findSharedDirectory)) }
     }
 
-    /// Empty only when nothing was written yet or everything was erased. Throws when the file cannot be read, and a
-    /// `DecodingError` when it is damaged. Needs no lock: the file is only ever replaced as a whole.
+    /// Empty only when nothing was written yet or everything was erased. Throws when the log or the marker file cannot be
+    /// read, and a `DecodingError` when one is damaged. Needs no lock: the files are only ever replaced as a whole.
     func read() throws -> Contents {
         let files = try findFiles()
         let contents = try decode(files.fileURL)
         // Read last, so that a clear in between is noticed.
-        return try contents.after(clearGeneration: generation(in: files))
+        return try contents.after(clearGeneration: markedGeneration(in: files) ?? 0)
     }
 
     private func decode(_ fileURL: URL) throws -> Contents {
@@ -98,20 +99,30 @@ struct CaptureFailureLog: Sendable {
     }
 
     /// How often the log was cleared, by either process. Takes no lock and reads only the marker file, so this is quick
-    /// enough for an event loop. Throws when it cannot be read.
+    /// enough for an event loop. The log is read as well only while there is no marker file, which the next append writes.
+    /// Throws when the marker file is damaged or cannot be read.
     func clearGeneration() throws -> Int {
-        try generation(in: findFiles())
-    }
-
-    private func generation(in files: Files) throws -> Int {
+        let files = try findFiles()
+        if let generation = try markedGeneration(in: files) {
+            return generation
+        }
         do {
-            return try JSONDecoder().decode(ClearMarker.self, from: Data(contentsOf: files.markerURL)).clearGeneration
-        } catch CocoaError.fileReadNoSuchFile {
-            return 0
+            return try decode(files.fileURL).clearGeneration
         } catch is DecodingError {
-            // The next clear still counts on from the log.
             return 0
         }
+    }
+
+    /// `nil` only when there is no marker file. One that is damaged or cannot be read throws instead: how many clears it
+    /// counted is unknown then, and a lower number would bring back what they erased.
+    private func markedGeneration(in files: Files) throws -> Int? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: files.markerURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+        return try JSONDecoder().decode(ClearMarker.self, from: data).clearGeneration
     }
 
     /// Adds a failure that happened just now.
@@ -120,17 +131,23 @@ struct CaptureFailureLog: Sendable {
     }
 
     /// Adds the failures, oldest first, except for those that happened before the log was cleared. Returns whether any was
-    /// added. Throws `SharedStoreLockError.lockTimeout` without adding any when the lock stays taken.
+    /// added. Throws without adding any when the marker file is damaged or cannot be read, until the next clear replaces it,
+    /// and `SharedStoreLockError.lockTimeout` when the lock stays taken.
     func append(_ failures: [PendingFailure]) throws -> Bool {
         let files = try findFiles()
         return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: appendTimeout) {
-            let generation = try generation(in: files)
+            let marked = try markedGeneration(in: files)
             var contents: Contents
             do {
-                contents = try decode(files.fileURL).after(clearGeneration: generation)
+                contents = try decode(files.fileURL).after(clearGeneration: marked ?? 0)
             } catch is DecodingError {
                 // A damaged file has nothing left to keep. One that cannot be read may have, so it is not replaced.
-                contents = .init(clearGeneration: generation)
+                contents = .init(clearGeneration: marked ?? 0)
+            }
+            // The higher count of both files, so a lost marker does not bring back what was erased.
+            let generation = contents.clearGeneration
+            if marked != generation {
+                try write(ClearMarker(clearGeneration: generation), to: files.markerURL)
             }
             let added = failures.filter { $0.clearGeneration >= generation }.map(\.failure)
             guard !added.isEmpty else { return false }
@@ -140,13 +157,17 @@ struct CaptureFailureLog: Sendable {
         }
     }
 
-    /// Returns whether there was anything to erase, which includes a file that is damaged or cannot be read. The clear is
-    /// counted either way. Throws `SharedStoreLockError.lockTimeout` without erasing anything when the lock stays taken.
+    /// Returns whether there was anything to erase, which includes a log that is damaged or cannot be read. The clear is
+    /// counted either way, and replaces a marker file that is damaged or cannot be read. Throws
+    /// `SharedStoreLockError.lockTimeout` without erasing anything when the lock stays taken.
     func clear(timeout: TimeInterval = lockTimeout) throws -> Bool {
         let files = try findFiles()
         return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: timeout) {
             let contents = try? decode(files.fileURL)
-            let generation = try max(generation(in: files), contents?.clearGeneration ?? 0) + 1
+            // Replacing the marker would keep its permissions. Not deleted, so there is no moment without one.
+            chmod(files.markerURL.path, 0o600)
+            let marked = (try? markedGeneration(in: files)) ?? 0
+            let generation = max(marked, contents?.clearGeneration ?? 0) + 1
             // Counted first, so failures that survive an interrupted clear are not read any more.
             try write(ClearMarker(clearGeneration: generation), to: files.markerURL)
             if contents == nil {
