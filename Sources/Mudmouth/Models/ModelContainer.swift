@@ -72,10 +72,14 @@ extension ModelContainer {
         return try! ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
     }()
 
-    private static func sharedStoreURL() throws -> URL {
+    static func sharedDirectory() throws -> URL {
         guard let directory = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.jp.qleap.intrcptr")
         else { throw SharedStoreError.appGroupUnavailable }
-        return directory.appendingPathComponent("Mudmouth.sqlite")
+        return directory
+    }
+
+    private static func sharedStoreURL() throws -> URL {
+        try sharedDirectory().appendingPathComponent("Mudmouth.sqlite")
     }
 
     static func open(at url: URL) throws -> ModelContainer {

@@ -20,6 +20,8 @@ import UserNotifications
 public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     /// App Group defaults key of the last reason an exchange could not be recorded.
     public static let recordingErrorKey = "mudmouth.recording.lastError"
+    /// Darwin notification posted after an exchange was saved or the recording error changed, at most every 0.5 seconds.
+    public static let historyDidChangeNotification = "jp.qleap.mudmouth.historyDidChange"
 
     private let options: [ProxyOption]
     /// Without an available store traffic is still forwarded, just not recorded.
@@ -140,6 +142,7 @@ extension ProxyRecorder {
         // Called for every skipped exchange, so avoid writing the same reason again.
         if lastRecordingError(in: defaults) != error.rawValue {
             defaults.set(error.rawValue, forKey: recordingErrorKey)
+            HistoryChangeNotifier.shared.historyDidChange()
         }
     }
 
@@ -147,6 +150,7 @@ extension ProxyRecorder {
         // Called for every recorded exchange, so avoid writing when there is nothing to clear.
         if defaults.object(forKey: recordingErrorKey) != nil {
             defaults.removeObject(forKey: recordingErrorKey)
+            HistoryChangeNotifier.shared.historyDidChange()
         }
     }
 }

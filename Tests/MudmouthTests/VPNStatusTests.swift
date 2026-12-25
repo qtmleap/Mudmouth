@@ -109,6 +109,29 @@ public final class VPNStatusTests: XCTestCase {
         XCTAssertNil(error)
     }
 
+    func testQueryNeverGuessesWhenTheConfigurationCannotBeRead() async {
+        let connection = FakeConnection(.connected)
+        let loader = Loader(result: .failure(.expected))
+        let mudmouth = makeMudmouth { try loader.result.get() }
+        var result = await mudmouth.queryVPNStatus()
+        XCTAssertEqual(result, .unavailable)
+
+        loader.result = .success([FakeManager(connection)])
+        result = await mudmouth.queryVPNStatus()
+        XCTAssertEqual(result, .status(.connected))
+
+        // Not even the last loaded configuration is trusted.
+        connection.fakeStatus = .disconnected
+        loader.result = .failure(.expected)
+        result = await mudmouth.queryVPNStatus()
+        XCTAssertEqual(result, .unavailable)
+
+        // Read successfully, and there is none.
+        loader.result = .success([])
+        result = await mudmouth.queryVPNStatus()
+        XCTAssertEqual(result, .status(.invalid))
+    }
+
     func testConfigurationsOfOtherProvidersAreIgnored() async {
         let mudmouth = makeMudmouth { [FakeManager(FakeConnection(.connected), provider: "com.example.other")] }
         let status = await mudmouth.currentVPNStatus()

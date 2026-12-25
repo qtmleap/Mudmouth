@@ -25,6 +25,7 @@ final class RecordStore {
     private nonisolated(unsafe) let defaults: UserDefaults
     private let operations: Operations
     private let maxTotalBytes: Int
+    private let lockURL: URL?
     /// Not reduced by deletions made elsewhere (host limit, the app), so it is recounted before pruning.
     private var estimatedBytes: Int?
     private var hasUnmeasuredRecords = true
@@ -34,11 +35,13 @@ final class RecordStore {
         defaults: UserDefaults = CaptureAuthorization.defaults,
         maxTotalBytes: Int = ProxyRecorder.maxTotalRecordedBytes,
         operations: Operations = .init(),
+        lockURL: URL? = nil,
     ) {
         self.container = container
         self.defaults = defaults
         self.maxTotalBytes = maxTotalBytes
         self.operations = operations
+        self.lockURL = lockURL
     }
 
     /// `nil` when the history cannot be opened: the tunnel then forwards traffic without recording it.
@@ -56,6 +59,19 @@ final class RecordStore {
 
     /// Saves one exchange and returns its record ID, or `nil` after flagging why it was not recorded.
     func save(_ message: HTTP.MessageContainer) -> UUID? {
+        do {
+            // Covers pruning too: the app may be deleting the same oldest records.
+            guard let id = try SharedStoreLock.withLock(lockURL: lockURL, { saveLocked(message) }) else { return nil }
+            ProxyRecorder.clearRecordingError(in: defaults)
+            HistoryChangeNotifier.shared.historyDidChange()
+            return id
+        } catch {
+            ProxyRecorder.setRecordingError(.saveFailed, in: defaults)
+            return nil
+        }
+    }
+
+    private func saveLocked(_ message: HTTP.MessageContainer) -> UUID? {
         let context = container.mainContext
         let host = message.request.host
         let group: RecordGroup?
@@ -82,7 +98,6 @@ final class RecordStore {
             ProxyRecorder.setRecordingError(.saveFailed, in: defaults)
             return nil
         }
-        ProxyRecorder.clearRecordingError(in: defaults)
         // The new record is already saved, so a failed prune is simply retried with the next exchange.
         do {
             try ProxyRecorder.pruneHistory(forHost: host, in: context)

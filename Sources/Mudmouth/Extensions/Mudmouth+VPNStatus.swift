@@ -8,7 +8,26 @@
 @preconcurrency import NetworkExtension
 import SwiftyLogger
 
+public enum VPNStatusQueryResult: Sendable, Equatable {
+    /// Read from the current configuration. `.invalid` means that there is none.
+    case status(NEVPNStatus)
+    /// The configuration could not be read, so the tunnel may be running.
+    case unavailable
+}
+
 public extension Mudmouth {
+    /// Reloads the VPN configuration and returns its status only if that succeeded. Use this instead of
+    /// `currentVPNStatus()` before anything that must not happen while the tunnel may be running.
+    func queryVPNStatus() async -> VPNStatusQueryResult {
+        do {
+            let reloaded = try await reloadManager()
+            return .status(reloaded?.connection.status ?? .invalid)
+        } catch {
+            SwiftyLogger.error("Failed to load VPN configuration: \(error)")
+            return .unavailable
+        }
+    }
+
     /// Reloads the VPN configuration and returns its current status, or `.invalid` when there is none.
     /// If the configuration cannot be read, the status of the last loaded one is returned.
     func currentVPNStatus() async -> NEVPNStatus {
