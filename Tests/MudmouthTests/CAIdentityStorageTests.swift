@@ -58,7 +58,7 @@ public final class CAIdentityStorageTests: XCTestCase {
 
         let certificate = try XCTUnwrap(mudmouth.certificate)
         XCTAssertEqual(try certificate.extensions.basicConstraints, .isCertificateAuthority(maxPathLength: 0))
-        XCTAssertEqual(try certificate.extensions.nameConstraints.map { Array($0.permittedDNSDomains) }, ["nintendo.net", "nintendo.com"])
+        XCTAssertNil(try certificate.extensions.nameConstraints)
         XCTAssertTrue(mudmouth.isCAIdentityValid)
         XCTAssertNil(mudmouth.caLoadError)
         XCTAssertEqual(storage.writeCount, 2)

@@ -43,11 +43,8 @@ public final class Mudmouth {
         caIdentity?.isValid ?? false
     }
 
-    /// 新しいCA証明書のNameConstraintsで許可するドメイン
-    public nonisolated static let defaultPermittedDNSDomains: [String] = [
-        "nintendo.net",
-        "nintendo.com",
-    ]
+    /// 新しいCA証明書のNameConstraintsで許可するドメイン（空配列は任意ホスト許可の汎用モード）
+    public nonisolated static let defaultPermittedDNSDomains: [String] = []
 
     public static let `default`: Mudmouth = .init()
     private let caStore: CAIdentityStore
