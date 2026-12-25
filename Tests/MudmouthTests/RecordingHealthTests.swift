@@ -182,7 +182,7 @@ public final class RecordingHealthTests: XCTestCase {
         let stores = RecordStoreProvider(defaults: defaults, open: { throw Failure.expected }, failures: failures)
         ProxyRecorder(options: [option(host)], stores: stores) { false }.exchangeFailed(host: host, reason: "aborted")
         XCTAssertEqual(storedFailures(in: failures), [])
-        XCTAssertFalse(FileManager.default.fileExists(atPath: failures.fileURL.path))
+        XCTAssertFalse(try FileManager.default.fileExists(atPath: failures.fileURL.path))
     }
 
     func testOnlyTheLatestFailuresAreKeptAndChangesAreAnnounced() throws {

@@ -1322,6 +1322,22 @@
         }
       }
     },
+    "ERROR_BACKUP_EXCLUSION_FAILED" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The capture history could not be excluded from backups."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キャプチャ履歴をバックアップの対象から除外できませんでした。"
+          }
+        }
+      }
+    },
     "LABEL_CAPTURE_HOSTS" : {
       "localizations" : {
         "en" : {

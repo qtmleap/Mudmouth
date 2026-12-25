@@ -11,7 +11,8 @@ public extension ProxyRecorder {
     static let maxRecentFailures = CaptureFailureLog.maxFailures
 
     /// The latest exchanges of captured hosts that never completed, oldest first. Empty when there were none yet or they
-    /// were erased. Throws when they cannot be read or are damaged, so that this is not mistaken for no failures.
+    /// were erased. Throws when they cannot be read or are damaged, so that this is not mistaken for no failures, and
+    /// `SharedStoreLockError.sharedContainerUnavailable` while the App Group container cannot be found.
     static func loadRecentFailures() throws -> [CaptureFailure] {
         try loadRecentFailures(in: .shared)
     }
@@ -21,7 +22,8 @@ public extension ProxyRecorder {
         recentFailures(in: .shared)
     }
 
-    /// Erases the failures for the app and the packet tunnel. Throws when they may still be there.
+    /// Erases the failures for the app and the packet tunnel. Throws when they may still be there, which includes
+    /// `SharedStoreLockError.sharedContainerUnavailable`.
     static func clearRecentFailures() throws {
         try clearRecentFailures(in: .shared, defaults: CaptureAuthorization.defaults)
     }

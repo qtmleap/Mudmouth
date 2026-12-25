@@ -11,17 +11,21 @@ import SwiftData
 /// Why the shared capture history cannot be reached at all.
 public enum SharedStoreError: LocalizedError, Equatable {
     case appGroupUnavailable
+    /// The captured traffic would end up in backups, so the history is not opened.
+    case backupExclusionFailed
 
     public var errorDescription: String? {
         switch self {
             case .appGroupUnavailable:
                 NSLocalizedString("ERROR_APP_GROUP_UNAVAILABLE", bundle: .module, comment: "")
+            case .backupExclusionFailed:
+                NSLocalizedString("ERROR_BACKUP_EXCLUSION_FAILED", bundle: .module, comment: "")
         }
     }
 }
 
 /// Keeps the opened shared container, so `openShared()` and `default` never use two containers for one file.
-private final class SharedContainerCache: @unchecked Sendable {
+final class SharedContainerCache: @unchecked Sendable {
     private let lock = NSLock()
     private var container: ModelContainer?
 
@@ -45,20 +49,43 @@ private final class SharedContainerCache: @unchecked Sendable {
     }
 }
 
+/// Keeps a directory and everything in it out of backups. The steps are replaceable so tests can fail them.
+struct BackupExclusion: Sendable {
+    var exclude: @Sendable (URL) throws -> Void = { directory in
+        var directory = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try directory.setResourceValues(values)
+    }
+
+    var isExcluded: @Sendable (URL) throws -> Bool = { directory in
+        // A new URL, because the one that was changed may answer from its cache instead of the disk.
+        try URL(fileURLWithPath: directory.path, isDirectory: true)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+    }
+
+    /// Returns only when the exclusion was read back from the disk.
+    func apply(to directory: URL) throws {
+        try exclude(directory)
+        guard try isExcluded(directory) else { throw SharedStoreError.backupExclusionFailed }
+    }
+}
+
 public extension ModelContainer {
     /// The shared store, or an empty in-memory one when it cannot be opened. Captures kept in the latter are lost,
     /// so callers that can report a failure should use `openShared()`.
     static let `default`: ModelContainer = (try? openShared()) ?? fallbackInMemoryContainer
 
     /// Opens the capture history in the App Group container. The opened container is reused by later calls.
+    /// Throws without opening it when it cannot be kept out of backups.
     static func openShared() throws -> ModelContainer {
-        try sharedCache.container { try open(at: sharedStoreURL()) }
+        try openShared(in: sharedCache, directory: sharedDirectory)
     }
 
     /// Permanently deletes the capture history. Never called automatically: only on an explicit user request,
     /// while the tunnel is stopped. Containers opened earlier must not be used afterwards.
     static func resetSharedStore() throws {
-        try sharedCache.reset { try removeStore(at: sharedStoreURL()) }
+        try sharedCache.reset { try removeStore(at: storeURL(in: sharedDirectory())) }
     }
 }
 
@@ -72,21 +99,24 @@ extension ModelContainer {
         return try! ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
     }()
 
-    static func sharedDirectory() throws -> URL {
-        guard let directory = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.jp.qleap.intrcptr")
-        else { throw SharedStoreError.appGroupUnavailable }
+    static func openShared(
+        in cache: SharedContainerCache, directory: () throws -> URL, backupExclusion: BackupExclusion = .init(),
+    ) throws -> ModelContainer {
+        try cache.container { try open(at: storeURL(in: directory()), backupExclusion: backupExclusion) }
+    }
+
+    private static func sharedDirectory() throws -> URL {
+        guard let directory = SharedStoreLock.findSharedDirectory() else { throw SharedStoreError.appGroupUnavailable }
         return directory
     }
 
-    private static func sharedStoreURL() throws -> URL {
-        try sharedDirectory().appendingPathComponent("Mudmouth.sqlite")
+    private static func storeURL(in directory: URL) -> URL {
+        directory.appendingPathComponent("Mudmouth.sqlite")
     }
 
-    static func open(at url: URL) throws -> ModelContainer {
-        var excluded = URLResourceValues()
-        excluded.isExcludedFromBackup = true
-        var directory = url.deletingLastPathComponent()
-        try? directory.setResourceValues(excluded)
+    /// The directory is excluded from backups before the store is created in it, and nothing is created if that fails.
+    static func open(at url: URL, backupExclusion: BackupExclusion = .init()) throws -> ModelContainer {
+        try backupExclusion.apply(to: url.deletingLastPathComponent())
         let configuration = ModelConfiguration(url: url, cloudKitDatabase: .none)
         return try ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
     }

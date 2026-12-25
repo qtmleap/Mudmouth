@@ -18,30 +18,58 @@ struct CaptureFailureLog: Sendable {
     }
 
     static let maxFailures = 50
-    static let shared: CaptureFailureLog = .init(directory: SharedStoreLock.defaultURL.deletingLastPathComponent())
+    static let shared: CaptureFailureLog = .init(findSharedDirectory: SharedStoreLock.findSharedDirectory)
 
-    let fileURL: URL
-    /// Not the lock of the history, which is held while records are saved and deleted.
-    let lockURL: URL
+    private struct Files {
+        let fileURL: URL
+        /// Not the lock of the history, which is held while records are saved and deleted.
+        let lockURL: URL
+
+        init(fileURL: URL, lockURL: URL) {
+            self.fileURL = fileURL
+            self.lockURL = lockURL
+        }
+
+        init(directory: URL) {
+            self.init(
+                fileURL: directory.appendingPathComponent("mudmouth-failures.json"),
+                lockURL: directory.appendingPathComponent("mudmouth-failures.lock"),
+            )
+        }
+    }
+
+    private let findFiles: @Sendable () throws -> Files
     private let now: @Sendable () -> Date
 
+    /// Throws `SharedStoreLockError.sharedContainerUnavailable` while the directory of a shared log cannot be found.
+    var fileURL: URL {
+        get throws { try findFiles().fileURL }
+    }
+
     init(fileURL: URL, lockURL: URL, now: @escaping @Sendable () -> Date = { .init() }) {
-        self.fileURL = fileURL
-        self.lockURL = lockURL
+        findFiles = { .init(fileURL: fileURL, lockURL: lockURL) }
         self.now = now
     }
 
     init(directory: URL, now: @escaping @Sendable () -> Date = { .init() }) {
-        self.init(
-            fileURL: directory.appendingPathComponent("mudmouth-failures.json"),
-            lockURL: directory.appendingPathComponent("mudmouth-failures.lock"),
-            now: now,
-        )
+        findFiles = { .init(directory: directory) }
+        self.now = now
+    }
+
+    /// Looks the directory up for every operation, which throws `SharedStoreLockError.sharedContainerUnavailable` as long
+    /// as there is none.
+    init(findSharedDirectory: @escaping @Sendable () -> URL?, now: @escaping @Sendable () -> Date = { .init() }) {
+        findFiles = { try .init(directory: SharedStoreLock.sharedDirectory(findDirectory: findSharedDirectory)) }
+        self.now = now
     }
 
     /// Empty only when nothing was written yet or everything was erased. Throws when the file cannot be read, and a
     /// `DecodingError` when it is damaged. Needs no lock: the file is only ever replaced as a whole.
     func read() throws -> Contents {
+        try read(from: fileURL)
+    }
+
+    private func read(from fileURL: URL) throws -> Contents {
         let data: Data
         do {
             data = try Data(contentsOf: fileURL)
@@ -53,10 +81,11 @@ struct CaptureFailureLog: Sendable {
 
     /// Returns `false` without adding anything when the log was cleared after the failure happened.
     func append(_ failure: CaptureFailure) throws -> Bool {
-        try SharedStoreLock.withLock(lockURL: lockURL) {
+        let files = try findFiles()
+        return try SharedStoreLock.withLock(lockURL: files.lockURL) {
             var contents: Contents
             do {
-                contents = try read()
+                contents = try read(from: files.fileURL)
             } catch is DecodingError {
                 // A damaged file has nothing left to keep. One that cannot be read may have, so it is not replaced.
                 contents = .init()
@@ -66,7 +95,7 @@ struct CaptureFailureLog: Sendable {
                 return false
             }
             contents.failures = (contents.failures + [failure]).suffix(Self.maxFailures)
-            try write(contents)
+            try write(contents, to: files.fileURL)
             return true
         }
     }
@@ -74,18 +103,19 @@ struct CaptureFailureLog: Sendable {
     /// Returns whether there was anything to erase, which includes a file that is damaged or cannot be read. The time is
     /// written either way.
     func clear() throws -> Bool {
-        try SharedStoreLock.withLock(lockURL: lockURL) {
-            let contents = try? read()
+        let files = try findFiles()
+        return try SharedStoreLock.withLock(lockURL: files.lockURL) {
+            let contents = try? read(from: files.fileURL)
             if contents == nil {
                 // Replacing the file would keep its permissions, and with them the reason why it cannot be read.
-                unlink(fileURL.path)
+                unlink(files.fileURL.path)
             }
-            try write(.init(clearedAt: now()))
+            try write(.init(clearedAt: now()), to: files.fileURL)
             return contents?.failures.isEmpty != true
         }
     }
 
-    private func write(_ contents: Contents) throws {
+    private func write(_ contents: Contents, to fileURL: URL) throws {
         try JSONEncoder().encode(contents)
             .write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }

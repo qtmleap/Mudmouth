@@ -51,8 +51,9 @@ extension ProxyRecorder {
     }
 
     static func droppedExchangeSummary(in defaults: UserDefaults) -> DroppedExchangeSummary {
-        let count = max(0, defaults.integer(forKey: droppedExchangeCountKey) - defaults.integer(forKey: acknowledgedDropCountKey))
-        return .init(count: count, lastDropDate: count > 0 ? defaults.object(forKey: lastDropDateKey) as? Date : nil)
+        let unacknowledgedDrops = max(0, defaults.integer(forKey: droppedExchangeCountKey) - defaults.integer(forKey: acknowledgedDropCountKey))
+        let lastDropDate = unacknowledgedDrops > 0 ? defaults.object(forKey: lastDropDateKey) as? Date : nil
+        return .init(count: unacknowledgedDrops, lastDropDate: lastDropDate)
     }
 
     static func acknowledgeDroppedExchanges(in defaults: UserDefaults) {

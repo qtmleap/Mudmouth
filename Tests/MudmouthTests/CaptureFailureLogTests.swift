@@ -7,6 +7,7 @@
 
 import Foundation
 @testable import Mudmouth
+import os
 import XCTest
 
 /// Two logs of one directory share nothing but the files, exactly like the app and the packet tunnel.
@@ -23,7 +24,7 @@ public final class CaptureFailureLogTests: XCTestCase {
         let directory = try makeDirectory()
         let log = CaptureFailureLog(fileURL: directory.appendingPathComponent("log.json"), lockURL: directory.appendingPathComponent("lock"))
         XCTAssertFalse(try log.clear())
-        XCTAssertTrue(FileManager.default.fileExists(atPath: log.fileURL.path))
+        XCTAssertTrue(try FileManager.default.fileExists(atPath: log.fileURL.path))
         XCTAssertEqual(try ProxyRecorder.loadRecentFailures(in: log), [])
         // The second one was written by earlier versions.
         for empty in ["{}", #"{"clearGeneration":3,"failures":[]}"#] {
@@ -97,7 +98,7 @@ public final class CaptureFailureLogTests: XCTestCase {
         // While the queue is suspended, only the caller could touch the disk.
         ProxyRecorder.failuresQueue.suspend()
         ProxyRecorder.addFailure(failure("/queued"), in: log)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: log.fileURL.path))
+        XCTAssertFalse(try FileManager.default.fileExists(atPath: log.fileURL.path))
         let isCleared = Result { try log.clear() }
         ProxyRecorder.addFailure(failure("/later"), in: log)
         ProxyRecorder.failuresQueue.resume()
@@ -153,7 +154,45 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: "mudmouth.recording.recentFailures"))
     }
 
+    // MARK: - Shared container
+
+    func testAnUnavailableSharedContainerIsReportedUntilItIsFound() throws {
+        let directory = try makeDirectory()
+        let defaults = try makeDefaults()
+        let real = CaptureFailureLog(directory: directory)
+        XCTAssertTrue(try real.append(failure("/real")))
+
+        let found = OSAllocatedUnfairLock<URL?>(initialState: nil)
+        let log = CaptureFailureLog(findSharedDirectory: { found.withLock { $0 } })
+        let temporaryFile = FileManager.default.temporaryDirectory.appendingPathComponent("mudmouth-failures.json")
+        try? FileManager.default.removeItem(at: temporaryFile)
+        assertUnavailable(try ProxyRecorder.loadRecentFailures(in: log))
+        assertUnavailable(try ProxyRecorder.clearRecentFailures(in: log, defaults: defaults))
+        assertUnavailable(try log.append(failure("/lost")))
+        XCTAssertEqual(ProxyRecorder.recentFailures(in: log), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: temporaryFile.path))
+        XCTAssertEqual(try real.read().failures.map(\.host), ["/real"])
+
+        found.withLock { $0 = directory }
+        XCTAssertEqual(try ProxyRecorder.loadRecentFailures(in: log).map(\.host), ["/real"])
+        XCTAssertTrue(try log.append(failure("/added")))
+        XCTAssertEqual(try real.read().failures.map(\.host), ["/real", "/added"])
+        try ProxyRecorder.clearRecentFailures(in: log, defaults: defaults)
+        XCTAssertEqual(try real.read().failures, [])
+        XCTAssertNotNil(try real.read().clearedAt)
+
+        // A success is not kept either.
+        found.withLock { $0 = nil }
+        assertUnavailable(try ProxyRecorder.loadRecentFailures(in: log))
+    }
+
     // MARK: - Helpers
+
+    private func assertUnavailable(_ expression: @autoclosure () throws -> some Any, line: UInt = #line) {
+        XCTAssertThrowsError(try expression(), line: line) { error in
+            XCTAssertEqual(error as? SharedStoreLockError, .sharedContainerUnavailable, line: line)
+        }
+    }
 
     private func failure(_ host: String) -> CaptureFailure {
         .init(host: host, reason: "aborted")

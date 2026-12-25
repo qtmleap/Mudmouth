@@ -7,12 +7,55 @@
 
 import Foundation
 @testable import Mudmouth
+import os
 import SwiftData
 import XCTest
 
 /// Works on temporary files only; the shared App Group store is never opened or removed here.
 @MainActor
 public final class ModelContainerTests: XCTestCase {
+    private enum Failure: Error { case expected }
+
+    func testTheSharedStoreIsExcludedFromBackupBeforeItIsCreated() throws {
+        let url = try makeStoreURL()
+        let directory = url.deletingLastPathComponent()
+        XCTAssertFalse(try BackupExclusion().isExcluded(directory))
+        let isStoreMissing = OSAllocatedUnfairLock(initialState: false)
+        var exclusion = BackupExclusion()
+        exclusion.isExcluded = { directory in
+            isStoreMissing.withLock { $0 = !FileManager.default.fileExists(atPath: url.path) }
+            return try BackupExclusion().isExcluded(directory)
+        }
+
+        let container = try ModelContainer.openShared(in: .init(), directory: { directory }, backupExclusion: exclusion)
+        XCTAssertEqual(container.configurations.map(\.url), [url])
+        XCTAssertTrue(isStoreMissing.withLock { $0 })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertTrue(try BackupExclusion().isExcluded(directory))
+    }
+
+    func testTheSharedStoreIsNotOpenedWithoutBackupExclusion() throws {
+        let url = try makeStoreURL()
+        let directory = url.deletingLastPathComponent()
+        let cache = SharedContainerCache()
+        func open(_ exclusion: BackupExclusion) throws -> ModelContainer {
+            try ModelContainer.openShared(in: cache, directory: { directory }, backupExclusion: exclusion)
+        }
+
+        XCTAssertThrowsError(try open(.init(exclude: { _ in throw Failure.expected }))) { XCTAssertTrue($0 is Failure) }
+        XCTAssertThrowsError(try open(.init(exclude: { _ in }, isExcluded: { _ in throw Failure.expected }))) { XCTAssertTrue($0 is Failure) }
+        // Reported as a success, but without any effect on the disk.
+        XCTAssertThrowsError(try open(.init(exclude: { _ in }))) { error in
+            XCTAssertEqual(error as? SharedStoreError, .backupExclusionFailed)
+            XCTAssertNotEqual(error.localizedDescription, "ERROR_BACKUP_EXCLUSION_FAILED")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+
+        // The failures are not kept, so a later attempt succeeds and its container is reused.
+        let container = try open(.init())
+        XCTAssertIdentical(try open(.init(exclude: { _ in throw Failure.expected })), container)
+    }
+
     func testUnreadableStoreThrowsAndIsUsableAfterRemoval() throws {
         let url = try makeStoreURL()
         try Data(repeating: 0x5A, count: 8_192).write(to: url)

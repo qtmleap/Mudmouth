@@ -44,8 +44,23 @@ public final class SharedStoreLockTests: XCTestCase {
             XCTAssertTrue(error is Failure)
         }
         XCTAssertEqual(try SharedStoreLock.withLock(lockURL: lockURL) { 42 }, 42)
-        XCTAssertEqual(SharedStoreLock.defaultURL.lastPathComponent, "mudmouth-store.lock")
-        XCTAssertEqual(try SharedStoreLock.withLock { 42 }, 42)
+    }
+
+    func testTheDefaultLockIsNeverSubstituted() throws {
+        XCTAssertThrowsError(try SharedStoreLock.defaultURL { nil }) { error in
+            XCTAssertEqual(error as? SharedStoreLockError, .sharedContainerUnavailable)
+            XCTAssertNotEqual(error.localizedDescription, "ERROR_APP_GROUP_UNAVAILABLE")
+        }
+        let directory = try makeDirectory()
+        XCTAssertEqual(try SharedStoreLock.defaultURL { directory }, directory.appendingPathComponent("mudmouth-store.lock"))
+        // Whether the test process may use the App Group depends on the runtime, but the outcome has to match.
+        if SharedStoreLock.findSharedDirectory() == nil {
+            XCTAssertThrowsError(try SharedStoreLock.withLock { XCTFail("Must not run") }) { error in
+                XCTAssertEqual(error as? SharedStoreLockError, .sharedContainerUnavailable)
+            }
+        } else {
+            XCTAssertEqual(try SharedStoreLock.withLock { 42 }, 42)
+        }
     }
 
     func testNothingRunsOrIsRecordedWithoutTheLock() throws {
