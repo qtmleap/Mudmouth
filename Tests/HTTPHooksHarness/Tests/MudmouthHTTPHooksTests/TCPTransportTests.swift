@@ -447,3 +447,124 @@ extension TCPTransportTests {
         await withCheckedContinuation { continuation in group.shutdownGracefully { _ in continuation.resume() } }
     }
 }
+
+/// Writes raw bytes, because `HTTPResponseEncoder` would add chunked framing to an HTTP/1.1 response without a length.
+private final class CloseDelimitedOrigin: ChannelInboundHandler {
+    typealias InboundIn = HTTPServerRequestPart
+    typealias OutboundOut = ByteBuffer
+    private let response: String
+
+    init(response: String) {
+        self.response = response
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        guard case .end = unwrapInboundIn(data) else { return }
+        let channel = context.channel
+        context.writeAndFlush(wrapOutboundOut(ByteBuffer(string: response))).whenComplete { _ in channel.close(promise: nil) }
+    }
+}
+
+/// Unlike `RecordingObserver`, tells a written response end (which is persisted) from one whose write failed (aborted).
+private final class WrittenEndObserver: HTTPExchangeObserving {
+    private let recorder: Recorder
+
+    init(recorder: Recorder) {
+        self.recorder = recorder
+    }
+
+    func requestHead(_: HTTPRequestHead) {}
+    func requestBody(_: ByteBuffer) {}
+    func responseHead(_ head: HTTPResponseHead) {
+        recorder.add("head \(head.status.code)")
+    }
+
+    func responseBody(_ buffer: ByteBuffer) {
+        recorder.add("body \(String(buffer: buffer))")
+    }
+
+    func responseEnd() {}
+    func responseEnd(written: EventLoopFuture<Void>) {
+        written.whenComplete { [recorder] result in
+            switch result {
+                case .success: recorder.add("recorded")
+                case .failure: recorder.add("aborted")
+            }
+        }
+    }
+
+    func exchangeFailed(host _: String, reason: String) {
+        recorder.add("failed \(reason)")
+    }
+}
+
+@available(macOS 14, iOS 17, *)
+extension TCPTransportTests {
+    func testRealTCPCloseDelimitedHTTP11ResponseCompletesClosesAndIsRecorded() async throws {
+        let reply = try await closeDelimitedReply(version: "1.1")
+        XCTAssertTrue(reply.lowercased().hasPrefix("http/1.1 200 ok\r\n"), reply)
+        // The client side is re-framed as chunked, so the terminating chunk proves that the response end was flushed.
+        XCTAssertTrue(reply.lowercased().contains("transfer-encoding: chunked\r\n"), reply)
+        XCTAssertTrue(reply.hasSuffix("\r\n\r\nc\r\n\(Fixture.json)\r\n0\r\n\r\n"), reply)
+    }
+
+    func testRealTCPCloseDelimitedHTTP10ResponseCompletesClosesAndIsRecorded() async throws {
+        let reply = try await closeDelimitedReply(version: "1.0")
+        XCTAssertTrue(reply.lowercased().hasPrefix("http/1.0 200 ok\r\n"), reply)
+        XCTAssertFalse(reply.lowercased().contains("transfer-encoding"), reply)
+        XCTAssertTrue(reply.hasSuffix("\r\n\r\n\(Fixture.json)"), reply)
+    }
+
+    /// Returns everything the client received once the proxy closed the connection; fails when it does not close in time.
+    private func closeDelimitedReply(version: String) async throws -> String {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        let resources = SocketResources()
+        let recorder = Recorder()
+        let result: Result<Data, Error>
+        do {
+            let received = group.next().makePromise(of: Data.self)
+            let response = "HTTP/\(version) 200 OK\r\nContent-Type: application/json\r\n\r\n\(Fixture.json)"
+            let origin = try await ServerBootstrap(group: group).childChannelInitializer { channel in
+                resources.add(channel)
+                return channel.pipeline.addHandlers([
+                    ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .dropBytes)), CloseDelimitedOrigin(response: response),
+                ])
+            }.bind(host: "127.0.0.1", port: 0).get()
+            resources.add(origin)
+            let originAddress = try XCTUnwrap(origin.localAddress)
+            let proxy = try await ServerBootstrap(group: group).childChannelInitializer { downstream in
+                resources.add(downstream)
+                let (local, remote) = GlueHandler.matchedPair()
+                return ClientBootstrap(group: downstream.eventLoop).channelInitializer { upstream in
+                    resources.add(upstream)
+                    return upstream.pipeline.addHandlers([
+                        HTTPRequestEncoder(), ByteToMessageHandler(HTTPResponseDecoder(leftOverBytesStrategy: .forwardBytes, informationalResponseStrategy: .forward)), remote,
+                    ])
+                }.connect(to: originAddress).flatMap { _ in
+                    downstream.pipeline.addHandlers([
+                        ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)), HTTPResponseEncoder(),
+                        HTTPHookHandler(
+                            authority: HTTPHookAuthority(host: "api.example.com"), processor: FakeProcessor(recorder: Recorder()),
+                            observer: WrittenEndObserver(recorder: recorder),
+                        ), local,
+                    ])
+                }
+            }.bind(host: "127.0.0.1", port: 0).get()
+            resources.add(proxy)
+            let proxyAddress = try XCTUnwrap(proxy.localAddress)
+            let client = try await ClientBootstrap(group: group).channelInitializer { channel in
+                resources.add(channel)
+                return channel.pipeline.addHandler(SocketRawReply(completed: received))
+            }.connect(to: proxyAddress).get()
+            try await client.writeAndFlush(ByteBuffer(string: "GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n")).get()
+            result = try await .success(received.futureResult.get())
+        } catch {
+            result = .failure(error)
+        }
+        // Before the cleanup, which would complete a pending exchange as aborted.
+        XCTAssertEqual(recorder.all, ["head 200", "body \(Fixture.json)", "recorded"])
+        await resources.closeAll()
+        await withCheckedContinuation { continuation in group.shutdownGracefully { _ in continuation.resume() } }
+        return try String(decoding: result.get(), as: UTF8.self)
+    }
+}

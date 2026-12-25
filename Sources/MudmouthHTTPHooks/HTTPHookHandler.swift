@@ -132,6 +132,8 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
         if responseBusy || !outboundQueue.isEmpty || responseEndsPending > 0 || refusingRequest {
             deferredClose.append((mode, promise))
             sendRefusalIfReady(context)
+            // A close-delimited response ends without a read-complete, so nothing else flushes the end this close waits for.
+            context.flush()
             return
         }
         if case .collecting = responseStage {
