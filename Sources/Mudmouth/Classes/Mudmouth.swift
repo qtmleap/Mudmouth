@@ -6,15 +6,12 @@
 //  Copyright © 2025 QuantumLeap, Corporation. All rights reserved.
 //
 
-import Crypto
 import Foundation
-import KeychainAccess
 @preconcurrency import NetworkExtension
 import NIO
 import NIOHTTP1
 import NIOSSL
 import OSLog
-import SwiftASN1
 import SwiftUI
 import SwiftyLogger
 import UniformTypeIdentifiers
@@ -31,28 +28,32 @@ public final class Mudmouth {
         }
     }
 
-    private(set) var privateKey: Certificate.PrivateKey! {
-        willSet {
-            SwiftyLogger.warning("Private key updated, regenerating certificate")
-            try? keychain.setPrivateKey(newValue)
-        }
+    /// CA秘密鍵と証明書。Keychainを読み取れない場合はnilのまま保持し、新規生成はしない
+    private var caIdentity: CAIdentity?
+    /// 直近のCA読み込みエラー
+    public private(set) var caLoadError: CAIdentityError?
+
+    /// CA証明書
+    var certificate: Certificate? {
+        caIdentity?.certificate
     }
 
-    private(set) var certificate: Certificate! {
-        willSet {
-            SwiftyLogger.warning("Certificate updated, saving to keychain")
-            try? keychain.setCertificate(newValue)
-        }
+    /// CA秘密鍵と証明書が正しい組かどうか
+    var isCAIdentityValid: Bool {
+        caIdentity?.isValid ?? false
     }
+
+    /// 新しいCA証明書のNameConstraintsで許可するドメイン
+    public nonisolated static let defaultPermittedDNSDomains: [String] = [
+        "nintendo.net",
+        "nintendo.com",
+    ]
 
     public static let `default`: Mudmouth = .init()
-    // 新規データはこの端末のみのKeychainに保存する
-    // NOTE: ライブラリを利用するアプリのバンドルIDで初期化
-    private let keychain: Keychain = .init(service: Bundle.main.bundleIdentifier!).synchronizable(false).accessibility(.afterFirstUnlockThisDeviceOnly)
+    private let caStore: CAIdentityStore
     private let port: Int = 16_836
     private let bundleIdentifier: String = "\(Bundle.main.bundleIdentifier!).packet-tunnel"
     private let generator: UINotificationFeedbackGenerator = .init()
-    private let notificationCenter: UNUserNotificationCenter = .current()
     private var timer: Timer?
     private var status: NEVPNStatus = .invalid
 
@@ -170,7 +171,7 @@ public final class Mudmouth {
             throw NSError(domain: "Mudmouth", code: 1, userInfo: [NSLocalizedDescriptionKey: "Set up the Interceptor VPN before starting capture."])
         }
         // キャプチャするドメインを指定して鍵を生成する
-        let keyPair: KeyPair = generateSiteKeyPair(hosts: options.targets(keyPath: \.capture))
+        let keyPair: KeyPair = try generateSiteKeyPair(hosts: options.targets(keyPath: \.capture))
         // VPN設定を有効化する
         manager.isEnabled = true
         // 何をしているのかはよくわからない
@@ -210,65 +211,70 @@ public final class Mudmouth {
         UIApplication.shared.open(URL(unsafeString: "com.nintendo.znca://znca/game/\(contentId.rawValue)"))
     }
 
-    /// NOTE: アプリ起動時に証明書を発行する
-    /// 多分失敗しないのであんまり気にしなくて大丈夫
-    /// - Returns: <#description#>
-    func generateCAKeyPair() {
-        let privateKey: Certificate.PrivateKey = .default
-        let certificate: Certificate = try! .init(privateKey)
-        self.privateKey = privateKey
-        self.certificate = certificate
+    /// CA証明書を再生成する。失敗した場合は現在のCAを維持する
+    func regenerateCAKeyPair() throws {
+        try updateCAIdentity(caStore.regenerate())
+        isVerified = getVerified()
+        isTrusted = getTrusted()
+    }
+
+    /// CA証明書を読み込む。保存項目が一つも存在しない場合だけ新規生成する
+    func reloadCAIdentity() {
+        do {
+            try updateCAIdentity(caStore.loadOrCreate())
+        } catch {
+            SwiftyLogger.error("Failed to load CA identity: \(error)")
+            caIdentity = nil
+            caLoadError = error
+        }
+    }
+
+    /// 端末ロック中などで読み込めていなかった場合だけ再読み込みする
+    func reloadCAIdentityIfNeeded() {
+        if caIdentity == nil {
+            reloadCAIdentity()
+        }
+    }
+
+    private func updateCAIdentity(_ identity: CAIdentity) {
+        caIdentity = identity
+        caLoadError = nil
     }
 
     /// サイト用の証明書を発行する
     /// NOTE: 現在は指定したサイトにのみ有効な設定
-    /// - Parameter url: <#url description#>
-    /// - Returns: <#description#>
-    private func generateSiteKeyPair(hosts: [String]) -> KeyPair {
+    /// - Parameter hosts: 証明書のSANに含めるホスト
+    func generateSiteKeyPair(hosts: [String]) throws -> KeyPair {
+        guard let caIdentity else {
+            throw caLoadError ?? .caUnavailable
+        }
         // サイト用の鍵
-        let caCertificateKey: Certificate.PrivateKey = .default
-        let certificate: Certificate = try! .init(
-            publicKey: caCertificateKey.publicKey,
-            issuerPrivateKey: privateKey,
-            issuer: certificate,
+        let privateKey: Certificate.PrivateKey = .default
+        let certificate: Certificate = try .init(
+            publicKey: privateKey.publicKey,
+            issuerPrivateKey: caIdentity.privateKey,
+            issuer: caIdentity.certificate,
             hosts: hosts,
         )
-        return .init(certificate: certificate, privateKey: caCertificateKey)
+        return .init(certificate: certificate, privateKey: privateKey)
     }
 
-    public init() {
+    /// NOTE: ライブラリを利用するアプリのバンドルIDで初期化
+    public convenience init(permittedDNSDomains: [String] = Mudmouth.defaultPermittedDNSDomains) {
+        self.init(storage: KeychainCAIdentityStorage(service: Bundle.main.bundleIdentifier!), permittedDNSDomains: permittedDNSDomains)
+    }
+
+    init(storage: any CAIdentityStorage, permittedDNSDomains: [String] = Mudmouth.defaultPermittedDNSDomains, observeLifecycle: Bool = true) {
         #if DEBUG || targetEnvironment(simulator)
         SwiftyLogger.debug("Mudmouth: Initializing in DEBUG mode")
         #else
         SwiftyLogger.debug("Mudmouth: Initializing in RELEASE mode")
         #endif
-        let legacy = Keychain(service: Bundle.main.bundleIdentifier!).synchronizable(true)
-        for key in ["privateKey", "certificate"] {
-            if (try? keychain.getData(key, ignoringAttributeSynchronizable: false)) == nil,
-               let data = try? legacy.getData(key, ignoringAttributeSynchronizable: false)
-            {
-                try? keychain.set(data, key: key)
-            }
+        caStore = .init(storage: storage, permittedDNSDomains: permittedDNSDomains)
+        reloadCAIdentity()
+        guard observeLifecycle else {
+            return
         }
-        privateKey = {
-            guard let privateKey = try? keychain.getPrivateKey()
-            else {
-                SwiftyLogger.warning("No private key found, generating a new one")
-                return .default
-            }
-            return privateKey
-        }()
-        certificate = {
-            guard let certificate = try? keychain.getCertificate()
-            else {
-                SwiftyLogger.warning("No certificate found, generating a new one")
-
-                return try! .init(privateKey)
-            }
-            return certificate
-        }()
-        try? keychain.setPrivateKey(privateKey)
-        try? keychain.setCertificate(certificate)
         NotificationCenter.default.addObserver(self, selector: #selector(statusDidChange), name: .NEVPNStatusDidChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(willEnterForegroundNotification), name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(didEnterBackgroundNotification), name: UIApplication.didEnterBackgroundNotification, object: nil)
@@ -300,6 +306,7 @@ public final class Mudmouth {
     @objc
     private func didBecomeActiveNotification() {
         SwiftyLogger.debug("Interceptor: DidBecomeActiveNotification")
+        reloadCAIdentityIfNeeded()
         isAPPInstalled = getAppInstalled()
         isVerified = getVerified()
         isTrusted = getTrusted()
@@ -327,7 +334,9 @@ extension Mudmouth {
     /// - Returns: <#description#>
     private func getVerified() -> Bool {
         SwiftyLogger.debug("Checking if certificate is installed")
-        let der = certificate.derRepresentation
+        guard let der = certificate?.derRepresentation else {
+            return false
+        }
         let secCertificate = SecCertificateCreateWithData(nil, der as CFData)!
         let policy = SecPolicyCreateBasicX509()
         var trust: SecTrust?
@@ -347,14 +356,18 @@ extension Mudmouth {
     /// - Returns: <#description#>
     private func getTrusted() -> Bool {
         SwiftyLogger.debug("Checking if certificate is trusted")
-        let url: URL = .init(string: "http://localhost")!
-        guard let certificate = SecCertificateCreateWithData(nil, generateSiteKeyPair(hosts: [url.host!]).certificate.derRepresentation as CFData)
+        guard let caCertificate = certificate else {
+            return false
+        }
+        let probeHost = Self.trustProbeHost(for: caCertificate, preferredHosts: options.map(\.host))
+        guard let keyPair = try? generateSiteKeyPair(hosts: [probeHost]),
+              let certificate = SecCertificateCreateWithData(nil, keyPair.certificate.derRepresentation as CFData)
         else {
             SwiftyLogger.error("Failed to create certificate from DER representation")
             return false
         }
         var trust: SecTrust?
-        let policy = SecPolicyCreateSSL(true, url.host! as NSString)
+        let policy = SecPolicyCreateSSL(true, probeHost as NSString)
         let status = SecTrustCreateWithCertificates(certificate, policy, &trust)
         guard status == errSecSuccess, let trust else {
             return false

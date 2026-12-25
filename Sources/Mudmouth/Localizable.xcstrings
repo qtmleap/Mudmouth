@@ -954,34 +954,18 @@
         }
       }
     },
-    "PRIVATE_KEY_DATA" : {
+    "PUBLIC_KEY_SHA256_FINGERPRINT" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Private Key"
+            "value" : "Public Key SHA-256"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "秘密鍵"
-          }
-        }
-      }
-    },
-    "PUBLIC_KEY_DATA" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Public Key"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "公開鍵"
+            "value" : "公開鍵 SHA-256"
           }
         }
       }
@@ -1430,6 +1414,166 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "通知を許可できません"
+          }
+        }
+      }
+    },
+    "BUTTON_RELOAD_CERTIFICATE" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reload"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "再読み込み"
+          }
+        }
+      }
+    },
+    "TITLE_CERTIFICATE_REGENERATION_ERROR" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unable to Generate Certificate"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "証明書を生成できません"
+          }
+        }
+      }
+    },
+    "ERROR_CA_KEYCHAIN_UNAVAILABLE" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The keychain can’t be read right now. Unlock your device and try again."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "現在キーチェーンを読み取れません。端末のロックを解除してから再度お試しください。"
+          }
+        }
+      }
+    },
+    "ERROR_CA_CORRUPTED" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The saved certificate data is damaged. Generate a new certificate."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存されている証明書データが破損しています。新しい証明書を生成してください。"
+          }
+        }
+      }
+    },
+    "ERROR_CA_KEY_CERTIFICATE_MISMATCH" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The certificate and its private key don’t match. Generate a new certificate."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "証明書と秘密鍵が一致しません。新しい証明書を生成してください。"
+          }
+        }
+      }
+    },
+    "ERROR_CA_GENERATION_FAILED" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The certificate couldn’t be created."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "証明書を作成できませんでした。"
+          }
+        }
+      }
+    },
+    "ERROR_CA_WRITE_FAILED" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The certificate couldn’t be saved to the keychain."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "証明書をキーチェーンに保存できませんでした。"
+          }
+        }
+      }
+    },
+    "ERROR_CA_UNAVAILABLE" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The certificate isn’t loaded."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "証明書が読み込まれていません。"
+          }
+        }
+      }
+    },
+    "ERROR_CERTIFICATE_EMPTY_HOSTS" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No capture hosts are specified."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キャプチャ対象のホストが指定されていません。"
+          }
+        }
+      }
+    },
+    "ERROR_CERTIFICATE_INVALID_VALIDITY" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The certificate validity period couldn’t be calculated."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "証明書の有効期間を計算できませんでした。"
           }
         }
       }
