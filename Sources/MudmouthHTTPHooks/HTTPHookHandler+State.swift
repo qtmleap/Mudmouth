@@ -12,6 +12,19 @@ import NIOHTTP1
 /// Internal nested types keep the event-loop-confined state model beside its handler.
 @available(macOS 14, iOS 17, *)
 extension HTTPHookHandler {
+    public convenience init(
+        authority: HTTPHookAuthority,
+        processor: (any HTTPPluginProcessing)?,
+        observer: (any HTTPExchangeObserving)? = nil,
+        isConsentGranted: @escaping @Sendable () -> Bool = { true },
+        limits: HTTPHookLimits = .init(),
+    ) {
+        self.init(
+            authority: authority, processor: processor, observer: observer, isConsentGranted: isConsentGranted,
+            configuration: HTTPHookConfiguration(limits: limits),
+        )
+    }
+
     final class Exchange {
         /// `nil` when the request did not match; unmatched exchanges only keep FIFO association.
         var request: HTTPPluginRequest?
@@ -81,6 +94,14 @@ extension HTTPHookHandler {
         // Immediately before applying or forwarding the buffered result.
         outcome.authorized = await processor.isAuthorized()
         return outcome
+    }
+
+    /// Reports exchanges that can no longer complete, by the authenticated host only.
+    func reportUnfinished(_ count: Int, reason: HTTPExchangeFailureReason) {
+        guard let observer, let host = authority.host else { return }
+        for _ in 0 ..< count {
+            observer.exchangeFailed(host: host, reason: reason.rawValue)
+        }
     }
 
     /// Reports a hook of a matched request; `nil` (unmatched, or nothing to say) reports nothing.

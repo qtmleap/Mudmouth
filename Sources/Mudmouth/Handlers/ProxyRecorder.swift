@@ -78,37 +78,88 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     }
 
     public func responseEnd() {
-        guard let slot = queues.popFirst(), let queue = slot else { return }
-        persist(queue)
+        guard let pending = finishExchange() else { return }
+        persist(pending)
     }
 
     /// Pops synchronously (FIFO), but persists only once the forwarded end was actually written.
     public func responseEnd(written: EventLoopFuture<Void>) {
-        guard let slot = queues.popFirst(), let queue = slot else { return }
-        written.whenSuccess { [self] in persist(queue) }
+        guard let pending = finishExchange() else { return }
+        written.whenComplete { [self] result in
+            switch result {
+                case .success:
+                    persist(pending)
+                case .failure:
+                    stores.budget.release(pending.reservation)
+                    recordFailure(host: pending.message.request.host, reason: HTTPExchangeFailureReason.aborted.rawValue)
+            }
+        }
     }
 
-    private func persist(_ queue: HTTP.MessageContainer) {
-        guard queue.response != nil, isConsentGranted(), let option = captureOption(for: queue.request.host),
-              let store = stores.storeOrFlag() else { return }
-        Task { @MainActor [isConsentGranted] in
-            guard isConsentGranted(), let recordID = store.save(queue)?.uuidString,
-                  isConsentGranted(), option.notify,
-                  let path = URL(string: queue.request.path)?.path,
-                  option.targets(keyPath: \.notify).contains(path) else { return }
-            let center = UNUserNotificationCenter.current()
-            let settings = await center.notificationSettings()
-            guard isConsentGranted(), settings.authorizationStatus == .authorized else { return }
-            let content = UNMutableNotificationContent()
-            content.title = NSLocalizedString("UNNOTIFICATION_REQUEST_TITLE", bundle: .module, comment: "")
-            content.body = NSLocalizedString("UNNOTIFICATION_REQUEST_BODY", bundle: .module, comment: "")
-            content.userInfo = ["recordID": recordID]
-            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
-            try? await center.add(UNNotificationRequest(identifier: recordID, content: content, trigger: trigger))
-            if !isConsentGranted() {
-                center.removePendingNotificationRequests(withIdentifiers: [recordID])
-                center.removeDeliveredNotifications(withIdentifiers: [recordID])
+    public func exchangeFailed(host: String, reason: String) {
+        // The connection is closing, so none of the outstanding exchanges can complete any more.
+        queues.removeAll()
+        recordFailure(host: host, reason: reason)
+    }
+
+    /// Only hosts selected for capture are kept, and nothing once the consent was withdrawn. The selected host is stored
+    /// rather than the given one, which may come from an untrusted `Host` header.
+    private func recordFailure(host: String, reason: String) {
+        guard isConsentGranted(),
+              let option = options.first(where: { $0.capture && $0.host.lowercased() == host.lowercased() }) else { return }
+        Self.addFailure(.init(host: option.host.lowercased(), reason: reason), in: stores.defaults)
+    }
+
+    private struct PendingRecord {
+        let message: HTTP.MessageContainer
+        let reservation: RecordingBudget.Reservation
+    }
+
+    /// Takes the oldest exchange out of the queue. `nil` when it is not recorded, or dropped because too many are waiting.
+    private func finishExchange() -> PendingRecord? {
+        guard let slot = queues.popFirst(), let message = slot, let response = message.response else { return nil }
+        guard let reservation = stores.budget.reserve(bytes: message.request.storedByteCount + response.storedByteCount) else {
+            Self.setRecordingError(.overloaded, in: stores.defaults)
+            return nil
+        }
+        return .init(message: message, reservation: reservation)
+    }
+
+    private func persist(_ pending: PendingRecord) {
+        let (message, reservation) = (pending.message, pending.reservation)
+        guard isConsentGranted(), let option = captureOption(for: message.request.host), let store = stores.storeOrFlag() else {
+            stores.budget.release(reservation)
+            return
+        }
+        Task { @MainActor [isConsentGranted, stores] in
+            let recordID = isConsentGranted() ? store.save(message)?.uuidString : nil
+            stores.budget.release(reservation)
+            // Saving cleared the error, but this exchange was already waiting when a later one was dropped.
+            if stores.budget.hasRefused(since: reservation), Self.lastRecordingError(in: stores.defaults) == nil {
+                Self.setRecordingError(.overloaded, in: stores.defaults)
             }
+            guard let recordID, isConsentGranted(), option.notify,
+                  let path = URL(string: message.request.path)?.path,
+                  option.targets(keyPath: \.notify).contains(path) else { return }
+            // A separate task, so that the bodies are not kept in memory until the notification was added.
+            Task { await Self.notify(recordID: recordID, isConsentGranted: isConsentGranted) }
+        }
+    }
+
+    @MainActor
+    private static func notify(recordID: String, isConsentGranted: @Sendable () -> Bool) async {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        guard isConsentGranted(), settings.authorizationStatus == .authorized else { return }
+        let content = UNMutableNotificationContent()
+        content.title = NSLocalizedString("UNNOTIFICATION_REQUEST_TITLE", bundle: .module, comment: "")
+        content.body = NSLocalizedString("UNNOTIFICATION_REQUEST_BODY", bundle: .module, comment: "")
+        content.userInfo = ["recordID": recordID]
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+        try? await center.add(UNNotificationRequest(identifier: recordID, content: content, trigger: trigger))
+        if !isConsentGranted() {
+            center.removePendingNotificationRequests(withIdentifiers: [recordID])
+            center.removeDeliveredNotifications(withIdentifiers: [recordID])
         }
     }
 }
@@ -116,8 +167,9 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
 // MARK: - Recording status
 
 public extension ProxyRecorder {
-    /// Why the latest exchange was not recorded: a fixed category that never contains captured data.
-    /// `nil` once an exchange was recorded again.
+    /// Why recording does not work as expected: a fixed category that never contains captured data. An exchange was not
+    /// recorded, or (`retention_failed`) old records could not be deleted. `nil` once an exchange was recorded without
+    /// a problem again.
     static func lastRecordingError() -> String? {
         lastRecordingError(in: CaptureAuthorization.defaults)
     }
@@ -132,6 +184,10 @@ extension ProxyRecorder {
         case storeUnavailable = "store_unavailable"
         case fetchFailed = "fetch_failed"
         case saveFailed = "save_failed"
+        /// Exchanges arrived faster than they could be saved, so some were dropped.
+        case overloaded = "recording_overloaded"
+        /// The exchange was saved, but the history could not be kept within its limits.
+        case retentionFailed = "retention_failed"
     }
 
     static func lastRecordingError(in defaults: UserDefaults) -> String? {
@@ -176,7 +232,12 @@ extension ProxyRecorder {
     }
 
     /// Deletes the oldest records of any host until `bytes` are freed, at most `batch` of them. Returns the freed bytes.
-    static func pruneOldest(freeing bytes: Int, batch: Int = maxPrunedPerSave, in context: ModelContext) throws -> Int {
+    static func pruneOldest(
+        freeing bytes: Int,
+        batch: Int = maxPrunedPerSave,
+        in context: ModelContext,
+        save: (ModelContext) throws -> Void = { try $0.save() },
+    ) throws -> Int {
         var descriptor = FetchDescriptor<Record>(sortBy: [SortDescriptor(\Record.capturedAt)])
         descriptor.fetchLimit = batch
         var freed = 0
@@ -185,7 +246,7 @@ extension ProxyRecorder {
             guard freed < bytes else { break }
             freed += record.storedByteCount
             hosts.insert(record.request.host)
-            try delete(record, in: context)
+            try delete(record, in: context, save: save)
         }
         // Unlike the limit of one host, this one can remove everything a host had.
         for host in hosts where try context.fetchCount(FetchDescriptor<Record>(predicate: #Predicate { $0.request.host == host })) == 0 {
@@ -193,7 +254,7 @@ extension ProxyRecorder {
                 context.delete(group)
             }
         }
-        try context.save()
+        try save(context)
         return freed
     }
 
@@ -220,13 +281,18 @@ extension ProxyRecorder {
         return records.reduce(0) { $0 + $1.storedByteCount }
     }
 
-    private static func delete(_ record: Record, in context: ModelContext) throws {
+    private static func delete(
+        _ record: Record, in context: ModelContext, save: (ModelContext) throws -> Void = { try $0.save() },
+    ) throws {
         // Delete the messages explicitly too: they hold the captured secrets and must not be orphaned.
         let (request, response) = (record.request, record.response)
+        // Load them first. SwiftData aborts the process when a failed deletion of an object that was never loaded is
+        // rolled back ("Unexpected backing data for snapshot creation").
+        _ = (request.id, response.id)
         context.delete(record)
         context.delete(request)
         context.delete(response)
         // Deleting loads both bodies, so save each one to avoid holding several in memory.
-        try context.save()
+        try save(context)
     }
 }

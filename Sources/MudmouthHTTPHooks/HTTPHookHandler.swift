@@ -24,19 +24,6 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
     /// - Parameters:
     ///   - authority: the authenticated CONNECT authority; never the Host header.
     ///   - processor: `nil` streams ordinary HTTP without hook processing.
-    public convenience init(
-        authority: HTTPHookAuthority,
-        processor: (any HTTPPluginProcessing)?,
-        observer: (any HTTPExchangeObserving)? = nil,
-        isConsentGranted: @escaping @Sendable () -> Bool = { true },
-        limits: HTTPHookLimits = .init(),
-    ) {
-        self.init(
-            authority: authority, processor: processor, observer: observer, isConsentGranted: isConsentGranted,
-            configuration: HTTPHookConfiguration(limits: limits),
-        )
-    }
-
     public init(
         authority: HTTPHookAuthority,
         processor: (any HTTPPluginProcessing)?,
@@ -131,6 +118,8 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
             context.close(mode: mode, promise: promise)
             return
         }
+        // Only the glue closes from this side, after the upstream connection closed or failed.
+        failureReason = .upstreamReset
         // A close from the server must not truncate a response that is still buffered or in flight.
         if refusingRequest, !refusalSent, !exchanges.isEmpty,
            !responseBusy, outboundQueue.isEmpty, responseEndsPending == 0
@@ -154,9 +143,9 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
 
     // MARK: Private state
 
-    private let authority: HTTPHookAuthority
+    let authority: HTTPHookAuthority
     private let processor: (any HTTPPluginProcessing)?
-    private let observer: (any HTTPExchangeObserving)?
+    let observer: (any HTTPExchangeObserving)?
     private let isConsentGranted: @Sendable () -> Bool
     let configuration: HTTPHookConfiguration
     private var limits: HTTPHookLimits {
@@ -164,6 +153,8 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
     }
 
     private var closed = false
+    /// Reported for the exchanges that are still unfinished when the connection is torn down.
+    private var failureReason = HTTPExchangeFailureReason.aborted
     private var refusingRequest = false
     private var refusalSent = false
     private var exchanges: [Exchange] = []
@@ -239,6 +230,7 @@ private extension HTTPHookHandler {
         pendingWrites.removeAll()
         lastResponseEnd = nil
         responseEndsPending = 0
+        reportUnfinished(exchanges.count, reason: failureReason)
         exchanges.removeAll()
         inboundQueueBytes = 0
         outboundQueueBytes = 0

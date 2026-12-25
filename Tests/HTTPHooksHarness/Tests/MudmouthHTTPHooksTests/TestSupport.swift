@@ -278,6 +278,10 @@ final class RecordingObserver: HTTPExchangeObserving {
     func responseEnd() {
         recorder.add("obs:res-end")
     }
+
+    func exchangeFailed(host: String, reason: String) {
+        recorder.add("obs:failed \(host) \(reason)")
+    }
 }
 
 // MARK: - Channel handlers

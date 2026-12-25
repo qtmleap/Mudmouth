@@ -20,12 +20,31 @@ public protocol HTTPExchangeObserving: AnyObject {
     /// Same moment as `responseEnd()`, but `written` completes with the local end-write. Observers that persist
     /// "what was actually forwarded" override this; the default reports immediately.
     func responseEnd(written: EventLoopFuture<Void>)
+    /// An exchange ended without a complete response, so its connection is closing and nothing else follows for it.
+    /// Called once per unfinished exchange. `host` is the authenticated CONNECT host and `reason` a fixed category
+    /// (see `HTTPExchangeFailureReason`): neither contains a path, header, body or error text.
+    /// A failed end-write is not reported here but by `written` of `responseEnd(written:)`.
+    func exchangeFailed(host: String, reason: String)
+}
+
+/// The values of `reason` in `HTTPExchangeObserving.exchangeFailed(host:reason:)`.
+public enum HTTPExchangeFailureReason: String, Sendable, CaseIterable {
+    /// The client went away, the tunnel stopped, or the proxy closed the connection.
+    case aborted
+    /// The server closed the connection before its response was complete.
+    case upstreamReset = "upstream_reset"
+    /// The server could not be reached; the client received a 502.
+    case badGateway = "upstream_502"
+    /// Connecting to the server timed out; the client received a 504.
+    case gatewayTimeout = "upstream_504"
 }
 
 public extension HTTPExchangeObserving {
     func responseEnd(written _: EventLoopFuture<Void>) {
         responseEnd()
     }
+
+    func exchangeFailed(host _: String, reason _: String) {}
 }
 
 /// Bounds for one connection.

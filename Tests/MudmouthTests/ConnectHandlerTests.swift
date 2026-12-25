@@ -7,9 +7,11 @@
 
 import Foundation
 @testable import Mudmouth
+import MudmouthHTTPHooks
 import NIOCore
 import NIOHTTP1
 import NIOPosix
+import os
 import XCTest
 
 public final class ConnectHandlerTests: XCTestCase {
@@ -25,10 +27,13 @@ public final class ConnectHandlerTests: XCTestCase {
     func testClientReceivesTheMappedStatus() async throws {
         let timedOut = HTTPProxyUpstream(address: { _, _ in throw ChannelError.connectTimeout(.seconds(1)) })
         let refused = try await HTTPProxyUpstream(address: Self.closedPort())
-        let timeoutReply = try await reply(upstream: timedOut)
+        let failures = FailureObserver()
+        let timeoutReply = try await reply(upstream: timedOut, observer: failures)
         XCTAssertTrue(timeoutReply.hasPrefix("HTTP/1.1 504 Gateway Timeout\r\n"), timeoutReply)
-        let refusedReply = try await reply(upstream: refused)
+        XCTAssertEqual(failures.all, ["example.com upstream_504"])
+        let refusedReply = try await reply(upstream: refused, observer: failures)
         XCTAssertTrue(refusedReply.hasPrefix("HTTP/1.1 502 Bad Gateway\r\n"), refusedReply)
+        XCTAssertEqual(failures.all, ["example.com upstream_504", "example.com upstream_502"])
     }
 
     /// Pins the call the packet tunnel makes. Without options it stops before opening the history or a port.
@@ -52,7 +57,7 @@ public final class ConnectHandlerTests: XCTestCase {
     }
 
     /// Everything the proxy sends back for one CONNECT until it closes the connection.
-    private func reply(upstream: HTTPProxyUpstream) async throws -> String {
+    private func reply(upstream: HTTPProxyUpstream, observer: FailureObserver) async throws -> String {
         let group = MultiThreadedEventLoopGroup.singleton
         let server = try await ServerBootstrap(group: group)
             .childChannelInitializer { channel in
@@ -60,7 +65,7 @@ public final class ConnectHandlerTests: XCTestCase {
                     try channel.pipeline.syncOperations.addHandlers([
                         ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
                         HTTPResponseEncoder(),
-                        ConnectHandler(allowedHosts: ["example.com"], isConsentGranted: { true }, upstream: upstream),
+                        ConnectHandler(allowedHosts: ["example.com"], isConsentGranted: { true }, upstream: upstream, observer: observer),
                     ])
                 }
             }
@@ -78,6 +83,22 @@ public final class ConnectHandlerTests: XCTestCase {
         try await server.close().get()
         return reply
     }
+}
+
+private final class FailureObserver: HTTPExchangeObserving, Sendable {
+    private let failures = OSAllocatedUnfairLock(initialState: [String]())
+
+    var all: [String] { failures.withLock { $0 } }
+
+    func exchangeFailed(host: String, reason: String) {
+        failures.withLock { $0.append("\(host) \(reason)") }
+    }
+
+    func requestHead(_: HTTPRequestHead) {}
+    func requestBody(_: ByteBuffer) {}
+    func responseHead(_: HTTPResponseHead) {}
+    func responseBody(_: ByteBuffer) {}
+    func responseEnd() {}
 }
 
 private final class ReplyCollector: ChannelInboundHandler {

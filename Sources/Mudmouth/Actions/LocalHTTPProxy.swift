@@ -130,14 +130,18 @@ final class LocalHTTPProxy: @unchecked Sendable {
                 .childChannelInitializer { channel in
                     guard channels.register(channel, generation: generation) else { return channel.close() }
                     let authority = HTTPHookAuthority()
+                    let observer = observerFactory()
                     return channel.pipeline.addHandlers(
                         [
                             CaptureConsentHandler(isConsentGranted: isConsentGranted),
                             ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
                             HTTPResponseEncoder(),
                             ConnectHandler(
-                                allowedHosts: allowedHosts, authority: authority,
-                                isConsentGranted: isConsentGranted, upstream: upstream,
+                                allowedHosts: allowedHosts,
+                                authority: authority,
+                                isConsentGranted: isConsentGranted,
+                                upstream: upstream,
+                                observer: observer,
                             ),
                             NIOSSLServerHandler(context: serverContext),
                             ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
@@ -145,7 +149,7 @@ final class LocalHTTPProxy: @unchecked Sendable {
                             HTTPHookHandler(
                                 authority: authority,
                                 processor: processor,
-                                observer: observerFactory(),
+                                observer: observer,
                                 isConsentGranted: isConsentGranted,
                                 configuration: hooks,
                             ),

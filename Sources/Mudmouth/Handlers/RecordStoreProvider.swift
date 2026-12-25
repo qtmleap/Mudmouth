@@ -21,9 +21,11 @@ final class RecordStoreProvider: Sendable {
         var retryAt: ContinuousClock.Instant
     }
 
+    /// Limits the finished exchanges of all connections that wait to be saved.
+    let budget: RecordingBudget
+    /// Where recording errors are kept. `UserDefaults` is documented as thread-safe but is not annotated `Sendable`.
+    nonisolated(unsafe) let defaults: UserDefaults
     private let state: OSAllocatedUnfairLock<State>
-    /// `UserDefaults` is documented as thread-safe but is not annotated `Sendable`.
-    private nonisolated(unsafe) let defaults: UserDefaults
     private let open: @Sendable () throws -> ModelContainer
     private let now: @Sendable () -> ContinuousClock.Instant
 
@@ -32,7 +34,9 @@ final class RecordStoreProvider: Sendable {
         defaults: UserDefaults = CaptureAuthorization.defaults,
         open: @escaping @Sendable () throws -> ModelContainer = { try ModelContainer.openShared() },
         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+        budget: RecordingBudget = .init(),
     ) {
+        self.budget = budget
         self.defaults = defaults
         self.open = open
         self.now = now

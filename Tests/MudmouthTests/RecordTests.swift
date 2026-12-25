@@ -160,7 +160,7 @@ public final class RecordTests: XCTestCase {
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { store.removePersistentDomain(forName: suite) }
 
-        XCTAssertEqual(CaptureAuthorization.version, 3)
+        XCTAssertEqual(CaptureAuthorization.version, 4)
         for previous in 1 ... 2 {
             store.set(previous, forKey: CaptureAuthorization.key)
             XCTAssertFalse(CaptureAuthorization.isGranted(in: store))

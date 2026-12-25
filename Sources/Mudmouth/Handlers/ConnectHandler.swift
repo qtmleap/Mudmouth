@@ -41,11 +41,13 @@ final class ConnectHandler: ChannelInboundHandler {
         authority: HTTPHookAuthority = HTTPHookAuthority(),
         isConsentGranted: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
         upstream: HTTPProxyUpstream = HTTPProxyUpstream(),
+        observer: (any HTTPExchangeObserving)? = nil,
     ) {
         self.allowedHosts = allowedHosts
         self.authority = authority
         self.isConsentGranted = isConsentGranted
         upstreamConfiguration = upstream
+        self.observer = observer
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -90,6 +92,7 @@ final class ConnectHandler: ChannelInboundHandler {
     private let authority: HTTPHookAuthority
     private let isConsentGranted: @Sendable () -> Bool
     private let upstreamConfiguration: HTTPProxyUpstream
+    private let observer: (any HTTPExchangeObserving)?
     private var upstream: Channel?
     private var state: State = .idle
     private var host: String?
@@ -179,6 +182,10 @@ final class ConnectHandler: ChannelInboundHandler {
         guard context.channel.isActive, isConsentGranted() else {
             abort(context: context)
             return
+        }
+        if let host {
+            let reason: HTTPExchangeFailureReason = status == .gatewayTimeout ? .gatewayTimeout : .badGateway
+            observer?.exchangeFailed(host: host, reason: reason.rawValue)
         }
         // The response encoder is still installed; close once the error response is flushed.
         respondAndClose(context: context, status: status)

@@ -54,7 +54,7 @@ public final class Mudmouth {
     private let caStore: CAIdentityStore
     private let port: Int = 16_836
     private let bundleIdentifier: String = "\(Bundle.main.bundleIdentifier!).packet-tunnel"
-    private let generator: UINotificationFeedbackGenerator = .init()
+    let generator: UINotificationFeedbackGenerator = .init()
     private var timer: Timer?
     private let loadManagers: @MainActor () async throws -> [NETunnelProviderManager]
 
@@ -160,6 +160,10 @@ public final class Mudmouth {
         }
         // キャプチャするドメインを指定して鍵を生成する
         let keyPair: KeyPair = try generateSiteKeyPair(hosts: options.targets(keyPath: \.capture))
+        #if !targetEnvironment(simulator)
+        // シミュレータではCAを信頼できないので、FirstLaunchViewと同様に確認しない
+        try requireTrustedCertificate()
+        #endif
         // VPN設定を有効化する
         manager.isEnabled = true
         // 何をしているのかはよくわからない
@@ -178,18 +182,13 @@ public final class Mudmouth {
         generator.notificationOccurred(.success)
     }
 
-    /// VPNトンネルを停止する
-    /// アプリが復帰したときにVPNを無効化する
-    @objc
-    public func stopVPNTunnel() {
-        SwiftyLogger.debug("Interceptor: Stopping VPN Tunnel")
-        // 非同期関数はobjcで定義できないのでTaskでラップする
-        Task(priority: .background, operation: {
-            if let manager = try await reloadManager() {
-                manager.connection.stopVPNTunnel()
-                generator.notificationOccurred(.success)
-            }
-        })
+    /// CA証明書の信頼状態を確認し直し、信頼されていなければ開始を中止する
+    /// NOTE: 信頼されていないCAで開始すると、対象ホストへの通信がすべて失敗する
+    func requireTrustedCertificate() throws {
+        isTrusted = getTrusted()
+        guard isTrusted else {
+            throw MudmouthError.certificateNotTrusted
+        }
     }
 
     /// 指定されたNintendo Switch Appのコンテンツを開く

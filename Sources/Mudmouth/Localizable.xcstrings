@@ -1626,6 +1626,22 @@
         }
       }
     },
+    "ERROR_CERTIFICATE_NOT_TRUSTED" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The certificate isn’t trusted. Turn on full trust for it in Settings > General > About > Certificate Trust Settings."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "証明書が信頼されていません。「設定」>「一般」>「情報」>「証明書信頼設定」で証明書を完全に信頼してください。"
+          }
+        }
+      }
+    },
     "ERROR_VPN_NOT_SET_UP" : {
       "localizations" : {
         "en" : {

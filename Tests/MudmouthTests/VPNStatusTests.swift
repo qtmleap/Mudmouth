@@ -11,6 +11,7 @@ import XCTest
 
 private final class FakeConnection: NEVPNConnection, @unchecked Sendable {
     var fakeStatus: NEVPNStatus
+    private(set) var stopCount = 0
 
     init(_ status: NEVPNStatus) {
         fakeStatus = status
@@ -18,6 +19,10 @@ private final class FakeConnection: NEVPNConnection, @unchecked Sendable {
     }
 
     override var status: NEVPNStatus { fakeStatus }
+
+    override func stopVPNTunnel() {
+        stopCount += 1
+    }
 }
 
 /// Never saved, so the VPN preferences of the device are not touched.
@@ -130,6 +135,57 @@ public final class VPNStatusTests: XCTestCase {
         loader.result = .success([])
         result = await mudmouth.queryVPNStatus()
         XCTAssertEqual(result, .status(.invalid))
+    }
+
+    // MARK: - Stopping
+
+    func testStopUsesTheReloadedConfiguration() async throws {
+        let connection = FakeConnection(.connected)
+        try await makeMudmouth { [FakeManager(connection)] }.stopVPNTunnelThrowing()
+        XCTAssertEqual(connection.stopCount, 1)
+        // Nothing is configured, so nothing can be running.
+        try await makeMudmouth { [] }.stopVPNTunnelThrowing()
+    }
+
+    func testStopFallsBackToTheLastLoadedConfiguration() async throws {
+        let connection = FakeConnection(.connected)
+        let loader = Loader(result: .success([FakeManager(connection)]))
+        let mudmouth = makeMudmouth { try loader.result.get() }
+        try await mudmouth.reloadManager()
+        loader.result = .failure(.expected)
+        try await mudmouth.stopVPNTunnelThrowing()
+        XCTAssertEqual(connection.stopCount, 1)
+    }
+
+    func testStopThrowsWhenNoConfigurationWasEverLoaded() async {
+        let mudmouth = makeMudmouth { throw Failure.expected }
+        do {
+            try await mudmouth.stopVPNTunnelThrowing()
+            XCTFail("The tunnel may still be running")
+        } catch {
+            XCTAssertTrue(error is Failure)
+        }
+    }
+
+    func testStopIsNotSkippedWhenTheCallerIsCancelled() async {
+        let connection = FakeConnection(.connected)
+        let mudmouth = makeMudmouth {
+            try Task.checkCancellation()
+            return [FakeManager(connection)]
+        }
+        let caller = Task { try await mudmouth.stopVPNTunnelThrowing() }
+        caller.cancel()
+        _ = await caller.result
+        XCTAssertEqual(connection.stopCount, 1)
+    }
+
+    // MARK: - Certificate trust
+
+    func testUntrustedCertificateIsRejected() {
+        XCTAssertThrowsError(try makeMudmouth { [] }.requireTrustedCertificate()) { error in
+            XCTAssertEqual(error as? MudmouthError, .certificateNotTrusted)
+            XCTAssertNotEqual(error.localizedDescription, "ERROR_CERTIFICATE_NOT_TRUSTED")
+        }
     }
 
     func testConfigurationsOfOtherProvidersAreIgnored() async {
