@@ -6,51 +6,46 @@
 //
 
 import Foundation
-import os
 
 public extension ProxyRecorder {
-    /// App Group defaults key of the latest exchanges that never completed.
-    static let recentFailuresKey = "mudmouth.recording.recentFailures"
-    static let maxRecentFailures = 50
+    static let maxRecentFailures = CaptureFailureLog.maxFailures
 
-    /// The latest exchanges of captured hosts that never completed, oldest first.
+    /// The latest exchanges of captured hosts that never completed, oldest first. Empty when they cannot be read.
     static func recentFailures() -> [CaptureFailure] {
-        recentFailures(in: CaptureAuthorization.defaults)
+        recentFailures(in: .shared)
     }
 
-    static func clearRecentFailures() {
-        clearRecentFailures(in: CaptureAuthorization.defaults)
+    /// Erases the failures for the app and the packet tunnel. Throws when they may still be there.
+    static func clearRecentFailures() throws {
+        try clearRecentFailures(in: .shared, defaults: CaptureAuthorization.defaults)
     }
 }
 
 extension ProxyRecorder {
-    /// Adding reads the list first, so two connections must not do it at the same time.
-    private static let failuresLock = OSAllocatedUnfairLock()
+    /// App Group defaults key where earlier versions kept the failures. It is only erased.
+    static let legacyFailuresKey = "mudmouth.recording.recentFailures"
+    /// Failures are reported on the event loop forwarding traffic, which must not wait for the lock or the disk.
+    static let failuresQueue = DispatchQueue(label: "jp.qleap.mudmouth.failures", qos: .utility)
 
-    static func recentFailures(in defaults: UserDefaults) -> [CaptureFailure] {
-        guard let data = defaults.data(forKey: recentFailuresKey) else { return [] }
-        return (try? JSONDecoder().decode([CaptureFailure].self, from: data)) ?? []
+    static func recentFailures(in log: CaptureFailureLog) -> [CaptureFailure] {
+        (try? log.read().failures) ?? []
     }
 
-    static func addFailure(_ failure: CaptureFailure, in defaults: UserDefaults) {
-        let isSaved = failuresLock.withLockUnchecked {
-            let failures = (recentFailures(in: defaults) + [failure]).suffix(maxRecentFailures)
-            guard let data = try? JSONEncoder().encode(Array(failures)) else { return false }
-            defaults.set(data, forKey: recentFailuresKey)
-            return true
-        }
-        if isSaved {
-            HistoryChangeNotifier.shared.historyDidChange()
+    static func addFailure(_ failure: CaptureFailure, in log: CaptureFailureLog) {
+        // Read before the failure is queued, so that a clear in the meantime covers it.
+        guard let generation = try? log.read().clearGeneration else { return }
+        let notifier = HistoryChangeNotifier.shared
+        failuresQueue.async {
+            if (try? log.append(failure, generation: generation)) == true {
+                notifier.historyDidChange()
+            }
         }
     }
 
-    static func clearRecentFailures(in defaults: UserDefaults) {
-        let isCleared = failuresLock.withLockUnchecked {
-            guard defaults.object(forKey: recentFailuresKey) != nil else { return false }
-            defaults.removeObject(forKey: recentFailuresKey)
-            return true
-        }
-        if isCleared {
+    static func clearRecentFailures(in log: CaptureFailureLog, defaults: UserDefaults) throws {
+        let isLegacyErased = defaults.object(forKey: legacyFailuresKey) != nil
+        defaults.removeObject(forKey: legacyFailuresKey)
+        if try log.clear() || isLegacyErased {
             HistoryChangeNotifier.shared.historyDidChange()
         }
     }

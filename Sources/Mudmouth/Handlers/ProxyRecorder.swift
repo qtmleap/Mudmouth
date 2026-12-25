@@ -20,7 +20,8 @@ import UserNotifications
 public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     /// App Group defaults key of the last reason an exchange could not be recorded.
     public static let recordingErrorKey = "mudmouth.recording.lastError"
-    /// Darwin notification posted after an exchange was saved or the recording error changed, at most every 0.5 seconds.
+    /// Darwin notification posted after the history, the failures, the dropped exchanges or the recording error changed,
+    /// at most every 0.5 seconds.
     public static let historyDidChangeNotification = "jp.qleap.mudmouth.historyDidChange"
 
     private let options: [ProxyOption]
@@ -29,11 +30,19 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     private let isConsentGranted: @Sendable () -> Bool
     /// One slot per outstanding exchange, in FIFO order. `nil` keeps the association for a hostless request
     /// or one that must not be recorded, so later responses never pair with the wrong request.
-    private var queues: Deque<HTTP.MessageContainer?> = []
+    private var queues: Deque<PendingRecord?> = []
+
+    /// An exchange with the budget it uses. Dropping it returns the budget, however the exchange ends.
+    private struct PendingRecord {
+        var message: HTTP.MessageContainer
+        let reservation: RecordingBudget.Reservation
+        /// A part of a body did not fit into the budget. Such an exchange is counted only once.
+        var isIncomplete = false
+    }
 
     /// Records kept for each host. Older ones are deleted when a new exchange is saved.
     static let maxRecordsPerHost = 500
-    /// Bounds the work done for one exchange when an existing history is far over the limit.
+    /// Bounds the work done at once when the history is far over a limit. The rest follows in further passes.
     static let maxPrunedPerSave = 32
     /// Header and body bytes kept across all hosts. The oldest records are deleted beyond it.
     static let maxTotalRecordedBytes = 256 * 1_024 * 1_024
@@ -56,25 +65,60 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
             queues.append(nil)
             return
         }
-        queues.append(.init(request: .init(head: head)))
+        let request = HTTP.Request(head: head)
+        let reservation = stores.budget.makeReservation()
+        guard reservation.add(bytes: request.storedByteCount) else {
+            queues.append(nil)
+            dropExchange()
+            return
+        }
+        queues.append(.init(message: .init(request: request), reservation: reservation))
     }
 
     public func requestBody(_ buffer: ByteBuffer) {
-        queues.last??.request.add(buffer)
+        guard let last = queues.last, var pending = last else { return }
+        retain(buffer, in: pending.message.request, of: &pending)
+        queues[queues.count - 1] = pending
     }
 
     public func responseHead(_ head: HTTPResponseHead) {
-        if let first = queues.first, var queue = first {
-            queue.response = .init(head: head)
-            queues[0] = queue
+        guard let first = queues.first, var pending = first else { return }
+        let response = HTTP.Response(head: head)
+        guard pending.reservation.add(bytes: response.storedByteCount) else {
+            queues[0] = nil
+            dropExchange(isCounted: pending.isIncomplete)
+            return
         }
+        pending.message.response = response
+        queues[0] = pending
     }
 
     public func responseBody(_ buffer: ByteBuffer) {
-        if let first = queues.first, var message = first {
-            message.response?.add(buffer)
-            queues[0] = message
+        guard let first = queues.first, var pending = first, let response = pending.message.response else { return }
+        retain(buffer, in: response, of: &pending)
+        queues[0] = pending
+    }
+
+    /// Keeps a part of a body as far as the budget allows. After one part was refused the rest of that body is not kept
+    /// either, because it would have a gap. Forwarding is not affected.
+    private func retain(_ buffer: ByteBuffer, in body: some RecordedBody, of pending: inout PendingRecord) {
+        guard !body.isBodyTruncated else { return }
+        guard pending.reservation.add(bytes: body.recordableByteCount(of: buffer)) else {
+            body.isBodyTruncated = true
+            if !pending.isIncomplete {
+                pending.isIncomplete = true
+                Self.addDroppedExchange(in: stores.defaults)
+            }
+            return
         }
+        body.add(buffer)
+    }
+
+    private func dropExchange(isCounted: Bool = false) {
+        if !isCounted {
+            Self.addDroppedExchange(in: stores.defaults)
+        }
+        Self.setRecordingError(.overloaded, in: stores.defaults)
     }
 
     public func responseEnd() {
@@ -90,7 +134,7 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
                 case .success:
                     persist(pending)
                 case .failure:
-                    stores.budget.release(pending.reservation)
+                    pending.reservation.release()
                     recordFailure(host: pending.message.request.host, reason: HTTPExchangeFailureReason.aborted.rawValue)
             }
         }
@@ -107,33 +151,28 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     private func recordFailure(host: String, reason: String) {
         guard isConsentGranted(),
               let option = options.first(where: { $0.capture && $0.host.lowercased() == host.lowercased() }) else { return }
-        Self.addFailure(.init(host: option.host.lowercased(), reason: reason), in: stores.defaults)
-    }
-
-    private struct PendingRecord {
-        let message: HTTP.MessageContainer
-        let reservation: RecordingBudget.Reservation
+        Self.addFailure(.init(host: option.host.lowercased(), reason: reason), in: stores.failures)
     }
 
     /// Takes the oldest exchange out of the queue. `nil` when it is not recorded, or dropped because too many are waiting.
     private func finishExchange() -> PendingRecord? {
-        guard let slot = queues.popFirst(), let message = slot, let response = message.response else { return nil }
-        guard let reservation = stores.budget.reserve(bytes: message.request.storedByteCount + response.storedByteCount) else {
-            Self.setRecordingError(.overloaded, in: stores.defaults)
+        guard let slot = queues.popFirst(), let pending = slot, pending.message.response != nil else { return nil }
+        guard pending.reservation.enqueue() else {
+            dropExchange(isCounted: pending.isIncomplete)
             return nil
         }
-        return .init(message: message, reservation: reservation)
+        return pending
     }
 
     private func persist(_ pending: PendingRecord) {
         let (message, reservation) = (pending.message, pending.reservation)
         guard isConsentGranted(), let option = captureOption(for: message.request.host), let store = stores.storeOrFlag() else {
-            stores.budget.release(reservation)
+            reservation.release()
             return
         }
         Task { @MainActor [isConsentGranted, stores] in
             let recordID = isConsentGranted() ? store.save(message)?.uuidString : nil
-            stores.budget.release(reservation)
+            reservation.release()
             // Saving cleared the error, but this exchange was already waiting when a later one was dropped.
             if stores.budget.hasRefused(since: reservation), Self.lastRecordingError(in: stores.defaults) == nil {
                 Self.setRecordingError(.overloaded, in: stores.defaults)
@@ -214,37 +253,40 @@ extension ProxyRecorder {
 // MARK: - History limits
 
 extension ProxyRecorder {
-    /// Deletes the oldest records of a host beyond `limit`, at most `batch` of them.
+    /// Deletes the oldest records of a host beyond `limit`, at most `batch` of them. Returns whether there are more.
     static func pruneHistory(
         forHost host: String,
         keeping limit: Int = maxRecordsPerHost,
         batch: Int = maxPrunedPerSave,
         in context: ModelContext,
-    ) throws {
+    ) throws -> Bool {
         let predicate = #Predicate<Record> { $0.request.host == host }
         let excess = try context.fetchCount(FetchDescriptor<Record>(predicate: predicate)) - limit
-        guard excess > 0 else { return }
+        guard excess > 0 else { return false }
         var descriptor = FetchDescriptor<Record>(predicate: predicate, sortBy: [SortDescriptor(\Record.capturedAt)])
         descriptor.fetchLimit = min(excess, batch)
-        for record in try context.fetch(descriptor) {
+        let records = try context.fetch(descriptor)
+        for record in records {
             try delete(record, in: context)
         }
+        return !records.isEmpty && excess > records.count
     }
 
-    /// Deletes the oldest records of any host until `bytes` are freed, at most `batch` of them. Returns the freed bytes.
+    /// Deletes the oldest records of any host until `bytes` are freed, at most `batch` of them.
     static func pruneOldest(
         freeing bytes: Int,
         batch: Int = maxPrunedPerSave,
         in context: ModelContext,
         save: (ModelContext) throws -> Void = { try $0.save() },
-    ) throws -> Int {
+    ) throws -> (records: Int, bytes: Int) {
         var descriptor = FetchDescriptor<Record>(sortBy: [SortDescriptor(\Record.capturedAt)])
         descriptor.fetchLimit = batch
-        var freed = 0
+        var freed = (records: 0, bytes: 0)
         var hosts: Set<String> = []
         for record in try context.fetch(descriptor) {
-            guard freed < bytes else { break }
-            freed += record.storedByteCount
+            guard freed.bytes < bytes else { break }
+            freed.records += 1
+            freed.bytes += record.storedByteCount
             hosts.insert(record.request.host)
             try delete(record, in: context, save: save)
         }

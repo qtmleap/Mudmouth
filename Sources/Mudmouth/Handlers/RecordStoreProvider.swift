@@ -21,10 +21,11 @@ final class RecordStoreProvider: Sendable {
         var retryAt: ContinuousClock.Instant
     }
 
-    /// Limits the finished exchanges of all connections that wait to be saved.
+    /// Limits what all connections hold in memory for recording.
     let budget: RecordingBudget
     /// Where recording errors are kept. `UserDefaults` is documented as thread-safe but is not annotated `Sendable`.
     nonisolated(unsafe) let defaults: UserDefaults
+    let failures: CaptureFailureLog
     private let state: OSAllocatedUnfairLock<State>
     private let open: @Sendable () throws -> ModelContainer
     private let now: @Sendable () -> ContinuousClock.Instant
@@ -35,7 +36,11 @@ final class RecordStoreProvider: Sendable {
         open: @escaping @Sendable () throws -> ModelContainer = { try ModelContainer.openShared() },
         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
         budget: RecordingBudget = .init(),
+        failures: CaptureFailureLog = .shared,
     ) {
+        self.failures = failures
+        // Hosts that failed before the failures moved to their own file must not stay behind unseen.
+        defaults.removeObject(forKey: ProxyRecorder.legacyFailuresKey)
         self.budget = budget
         self.defaults = defaults
         self.open = open

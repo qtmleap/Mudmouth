@@ -1,0 +1,124 @@
+//
+//  RetentionFollowUpTests.swift
+//  MudmouthTests
+//
+//  Copyright © 2025 QuantumLeap, Corporation. All rights reserved.
+//
+
+import Foundation
+@testable import Mudmouth
+import NIOCore
+import NIOHTTP1
+import os
+import SwiftData
+import XCTest
+
+/// The limits must be met even when one pass cannot delete enough and no further exchange arrives.
+@MainActor
+public final class RetentionFollowUpTests: XCTestCase {
+    func testTotalLimitIsMetWithoutAnotherExchange() async throws {
+        let (defaults, container) = try (makeDefaults(), makeContainer())
+        let context = container.mainContext
+        let small = message("/small").request.storedByteCount + message("/small").response.storedByteCount
+        let large = message("/large", size: 100 * small)
+        let largeBytes = large.request.storedByteCount + large.response.storedByteCount
+        // After 32 of the 80 small records are gone, the large one still does not fit next to the rest.
+        let limit = largeBytes + 40 * small
+        XCTAssertGreaterThan(limit - limit / 8, largeBytes)
+        let store = RecordStore(container: container, defaults: defaults, maxTotalBytes: limit, followUpDelay: .milliseconds(1))
+        for _ in 0 ..< 80 {
+            XCTAssertNotNil(store.save(message("/small")))
+        }
+        XCTAssertNotNil(store.save(large))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Record>()), 49)
+        XCTAssertGreaterThan(try ProxyRecorder.totalRecordedBytes(in: context), limit)
+        // It is not finished yet, but nothing went wrong.
+        XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
+
+        try await wait { try ProxyRecorder.totalRecordedBytes(in: context) <= limit }
+        XCTAssertEqual(try newestPath(in: context), "/large")
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<HTTP.Response>()), try context.fetchCount(FetchDescriptor<Record>()))
+        XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
+    }
+
+    func testHostLimitIsMetWithoutAnotherExchangeAndTheLockIsFreeInBetween() async throws {
+        let (defaults, container) = try (makeDefaults(), makeContainer())
+        let context = container.mainContext
+        let lockURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).lock")
+        addTeardownBlock { try? FileManager.default.removeItem(at: lockURL) }
+        let unlimited = RecordStore(container: container, defaults: defaults, lockURL: lockURL)
+        for index in 0 ..< 100 {
+            XCTAssertNotNil(unlimited.save(message("/\(index)")))
+        }
+        let passes = OSAllocatedUnfairLock(initialState: 0)
+        var operations = RecordStore.Operations()
+        operations.pruneHost = { host, context in
+            passes.withLock { $0 += 1 }
+            return try ProxyRecorder.pruneHistory(forHost: host, keeping: 5, in: context)
+        }
+        let store = RecordStore(
+            container: container, defaults: defaults, operations: operations, lockURL: lockURL, followUpDelay: .milliseconds(1),
+        )
+        XCTAssertNotNil(store.save(message("/last")))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Record>()), 101 - ProxyRecorder.maxPrunedPerSave)
+        // Would never return if the lock was kept until every record is gone.
+        XCTAssertEqual(try SharedStoreLock.withLock(lockURL: lockURL) { passes.withLock { $0 } }, 1)
+
+        try await wait { try context.fetchCount(FetchDescriptor<Record>()) == 5 }
+        XCTAssertEqual(try newestPath(in: context), "/last")
+        // Exactly as many as needed, and none after the limit was met.
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(passes.withLock { $0 }, 3)
+    }
+
+    func testAFailingFollowUpStopsAndIsReported() async throws {
+        let (defaults, container) = try (makeDefaults(), makeContainer())
+        let passes = OSAllocatedUnfairLock(initialState: 0)
+        var operations = RecordStore.Operations()
+        operations.pruneHost = { _, _ in
+            let pass = passes.withLock { passes in
+                passes += 1
+                return passes
+            }
+            guard pass == 1 else { throw CocoaError(.fileWriteOutOfSpace) }
+            return true
+        }
+        let store = RecordStore(container: container, defaults: defaults, operations: operations, followUpDelay: .milliseconds(1))
+        XCTAssertNotNil(store.save(message("/")))
+        XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
+        try await wait { ProxyRecorder.lastRecordingError(in: defaults) == "retention_failed" }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(passes.withLock { $0 }, 2)
+    }
+
+    // MARK: - Helpers
+
+    private func message(_ path: String, size: Int = 1) -> HTTP.MessageContainer {
+        let response = HTTP.Response(head: .init(version: .http1_1, status: .ok))
+        response.add(ByteBuffer(repeating: 0x61, count: size))
+        let head = HTTPRequestHead(version: .http1_1, method: .GET, uri: path, headers: ["Host": "example.com"])
+        return .init(request: .init(head: head), response: response)
+    }
+
+    private func newestPath(in context: ModelContext) throws -> String? {
+        try context.fetch(FetchDescriptor<Record>(sortBy: [SortDescriptor(\.capturedAt)])).last?.path
+    }
+
+    private func wait(until condition: () throws -> Bool) async throws {
+        for _ in 0 ..< 200 where try !condition() {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(try condition())
+    }
+
+    private func makeContainer() throws -> ModelContainer {
+        let configuration = ModelConfiguration(isStoredInMemoryOnly: true, groupContainer: .none, cloudKitDatabase: .none)
+        return try ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
+    }
+
+    private func makeDefaults() throws -> UserDefaults {
+        let suite = "MudmouthTests.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        return try XCTUnwrap(UserDefaults(suiteName: suite))
+    }
+}

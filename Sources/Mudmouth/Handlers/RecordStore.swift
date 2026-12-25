@@ -19,7 +19,8 @@ final class RecordStore {
 
         var save: @MainActor (ModelContext) throws -> Void = { try $0.save() }
 
-        var pruneHost: @MainActor (String, ModelContext) throws -> Void = { host, context in
+        /// Returns whether the host is still over its limit afterwards.
+        var pruneHost: @MainActor (String, ModelContext) throws -> Bool = { host, context in
             try ProxyRecorder.pruneHistory(forHost: host, in: context)
         }
     }
@@ -30,6 +31,8 @@ final class RecordStore {
     private let operations: Operations
     private let maxTotalBytes: Int
     private let lockURL: URL?
+    private let followUpDelay: Duration
+    private var followUp: Task<Void, Never>?
     /// Not reduced by deletions made elsewhere (host limit, the app), so it is recounted before pruning.
     private var estimatedBytes: Int?
     private var hasUnmeasuredRecords = true
@@ -43,7 +46,9 @@ final class RecordStore {
         maxTotalBytes: Int = ProxyRecorder.maxTotalRecordedBytes,
         operations: Operations = .init(),
         lockURL: URL? = nil,
+        followUpDelay: Duration = .milliseconds(50),
     ) {
+        self.followUpDelay = followUpDelay
         self.container = container
         self.defaults = defaults
         self.maxTotalBytes = maxTotalBytes
@@ -71,13 +76,19 @@ final class RecordStore {
         do {
             // Covers pruning too: the app may be deleting the same oldest records.
             let saved = try SharedStoreLock.withLock(lockURL: lockURL) {
-                saveLocked(message).map { (id: $0, isRetained: enforceLimits(savedHost: host, bytes: bytes)) }
+                saveLocked(message).map { id in
+                    unprunedHosts.insert(host)
+                    return (id: id, retention: enforceLimits(adding: bytes))
+                }
             }
-            guard let (id, isRetained) = saved else { return nil }
-            if isRetained {
-                ProxyRecorder.clearRecordingError(in: defaults)
-            } else {
+            guard let (id, retention) = saved else { return nil }
+            if retention.isFailed {
                 ProxyRecorder.setRecordingError(.retentionFailed, in: defaults)
+            } else {
+                ProxyRecorder.clearRecordingError(in: defaults)
+            }
+            if retention.hasMore {
+                scheduleFollowUp()
             }
             HistoryChangeNotifier.shared.historyDidChange()
             return id
@@ -117,34 +128,78 @@ final class RecordStore {
         return id
     }
 
-    /// Returns whether every limit could be applied. The new record is already saved, so a failure is not a lost
-    /// exchange: it is reported separately and retried with the next one. A failing step does not stop the others.
-    private func enforceLimits(savedHost host: String, bytes: Int) -> Bool {
-        unprunedHosts.insert(host)
-        for host in unprunedHosts where prune({ try operations.pruneHost(host, $0) }) {
-            unprunedHosts.remove(host)
-        }
-        let isTotalEnforced = prune { try enforceTotalLimit(adding: bytes, in: $0) }
-        if !isTotalEnforced {
-            estimatedBytes = nil
-        }
-        return isTotalEnforced && unprunedHosts.isEmpty
+    private struct Retention {
+        /// A limit could not be applied. The new record is already saved, so this is not a lost exchange: it is reported
+        /// separately and retried with the next one.
+        var isFailed = false
+        /// A limit is still exceeded after deleting as much as one pass may.
+        var hasMore = false
     }
 
-    /// Runs one step and rolls it back when it fails. It must use the context the records were saved with: SwiftData aborts
-    /// the process when a context still knows a group that another context of the same container deleted.
-    private func prune(_ step: (ModelContext) throws -> Void) -> Bool {
-        let context = container.mainContext
+    /// One pass over every limit. A failing step does not stop the others.
+    private func enforceLimits(adding bytes: Int) -> Retention {
+        var retention = Retention()
+        for host in unprunedHosts {
+            guard let hasMore = prune({ try operations.pruneHost(host, $0) }) else {
+                retention.isFailed = true
+                continue
+            }
+            if hasMore {
+                retention.hasMore = true
+            } else {
+                unprunedHosts.remove(host)
+            }
+        }
+        if let hasMore = prune({ try enforceTotalLimit(adding: bytes, in: $0) }) {
+            retention.hasMore = retention.hasMore || hasMore
+        } else {
+            retention.isFailed = true
+            estimatedBytes = nil
+        }
+        return retention
+    }
+
+    /// Continues until every limit is met, even if no further exchange arrives. The lock is free between two passes, so
+    /// the app is not kept waiting. This ends, because more is only expected after a pass that deleted something.
+    private func scheduleFollowUp() {
+        guard followUp == nil else { return }
+        followUp = Task { [weak self, followUpDelay] in
+            repeat {
+                try? await Task.sleep(for: followUpDelay)
+            } while self?.runFollowUp() == true
+            self?.followUp = nil
+        }
+    }
+
+    /// Returns whether another pass is needed.
+    private func runFollowUp() -> Bool {
         do {
-            try step(context)
-            return true
+            let retention = try SharedStoreLock.withLock(lockURL: lockURL) { enforceLimits(adding: 0) }
+            if retention.isFailed {
+                ProxyRecorder.setRecordingError(.retentionFailed, in: defaults)
+            }
+            HistoryChangeNotifier.shared.historyDidChange()
+            return retention.hasMore
         } catch {
-            context.rollback()
+            ProxyRecorder.setRecordingError(.retentionFailed, in: defaults)
             return false
         }
     }
 
-    private func enforceTotalLimit(adding bytes: Int, in context: ModelContext) throws {
+    /// Runs one step, or rolls it back and returns `nil` when it fails. It must use the context the records were saved with:
+    /// SwiftData aborts the process when a context still knows a group that another context of the same container deleted.
+    private func prune(_ step: (ModelContext) throws -> Bool) -> Bool? {
+        let context = container.mainContext
+        do {
+            return try step(context)
+        } catch {
+            context.rollback()
+            return nil
+        }
+    }
+
+    /// Returns whether the history is still over its limit afterwards.
+    private func enforceTotalLimit(adding bytes: Int, in context: ModelContext) throws -> Bool {
         var added = bytes
         if hasUnmeasuredRecords {
             let measured = try ProxyRecorder.measureLegacyRecords(in: context)
@@ -153,14 +208,16 @@ final class RecordStore {
         }
         let estimate = try estimatedBytes.map { $0 + added } ?? ProxyRecorder.totalRecordedBytes(in: context)
         estimatedBytes = estimate
-        guard estimate > maxTotalBytes else { return }
+        guard estimate > maxTotalBytes else { return false }
         let total = try ProxyRecorder.totalRecordedBytes(in: context)
         guard total > maxTotalBytes else {
             estimatedBytes = total
-            return
+            return false
         }
         // Leave some headroom, so a full history is not recounted for every exchange.
         let target = maxTotalBytes - maxTotalBytes / 8
-        estimatedBytes = try total - ProxyRecorder.pruneOldest(freeing: total - target, in: context, save: operations.save)
+        let freed = try ProxyRecorder.pruneOldest(freeing: total - target, in: context, save: operations.save)
+        estimatedBytes = total - freed.bytes
+        return freed.records > 0 && total - freed.bytes > maxTotalBytes
     }
 }

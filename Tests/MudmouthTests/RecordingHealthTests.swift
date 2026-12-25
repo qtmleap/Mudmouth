@@ -10,6 +10,7 @@ import Foundation
 import NIOCore
 import NIOEmbedded
 import NIOHTTP1
+import os
 import SwiftData
 import XCTest
 
@@ -46,29 +47,19 @@ public final class RecordingHealthTests: XCTestCase {
         XCTAssertTrue(try paths(in: container).contains("/next"))
     }
 
-    func testBudgetLimitsBytesAndIsReleased() throws {
-        XCTAssertEqual(RecordingBudget.maxBytes, 16_777_216)
-        let budget = RecordingBudget(maxExchanges: 3, maxBytes: 100)
-        let first = try XCTUnwrap(budget.reserve(bytes: 60))
-        XCTAssertNil(budget.reserve(bytes: 41))
-        XCTAssertTrue(budget.hasRefused(since: first))
-        let second = try XCTUnwrap(budget.reserve(bytes: 40))
-        XCTAssertFalse(budget.hasRefused(since: second))
-        budget.release(first)
-        XCTAssertNotNil(budget.reserve(bytes: 60))
-    }
-
     func testEveryWayAnExchangeEndsReleasesItsReservation() async throws {
         let (defaults, container) = try (makeDefaults(), makeContainer())
+        let failures = try makeFailureLog()
         let budget = RecordingBudget(maxExchanges: 1)
         let consent = Flag()
-        let stores = RecordStoreProvider(defaults: defaults, open: { container }, budget: budget)
+        let stores = RecordStoreProvider(defaults: defaults, open: { container }, budget: budget, failures: failures)
         let recorder = ProxyRecorder(options: [option(host)], stores: stores) { consent.isOn }
         let loop = EmbeddedEventLoop()
 
         // The end was never written.
         exchange("/unwritten", with: recorder, written: loop.makeFailedFuture(Failure.expected))
-        XCTAssertEqual(ProxyRecorder.recentFailures(in: defaults).map(\.reason), ["aborted"])
+        XCTAssertEqual(storedFailures(in: failures).map(\.reason), ["aborted"])
+        XCTAssertEqual(budget.retainedBytes, 0)
 
         // Revoked while the end was being written, and while the exchange was waiting to be saved.
         let written = loop.makePromise(of: Void.self)
@@ -80,6 +71,7 @@ public final class RecordingHealthTests: XCTestCase {
         consent.isOn = false
         XCTAssertEqual(budget.pendingExchanges, 1)
         try await wait { budget.pendingExchanges == 0 }
+        XCTAssertEqual(budget.retainedBytes, 0)
         consent.isOn = true
 
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: defaults))
@@ -97,7 +89,7 @@ public final class RecordingHealthTests: XCTestCase {
         operations.pruneHost = { [host] pruned, _ in
             guard pruned == host, isFailing.isOn else {
                 prunedHosts.insert(pruned)
-                return
+                return false
             }
             throw Failure.expected
         }
@@ -164,52 +156,53 @@ public final class RecordingHealthTests: XCTestCase {
     // MARK: - Failed exchanges
 
     func testFailuresOfCapturedHostsAreKeptWithoutContent() throws {
-        let defaults = try makeDefaults()
-        let stores = RecordStoreProvider(defaults: defaults, open: { throw Failure.expected })
+        let (defaults, failures) = try (makeDefaults(), makeFailureLog())
+        let stores = RecordStoreProvider(defaults: defaults, open: { throw Failure.expected }, failures: failures)
         let recorder = ProxyRecorder(options: [option("Example.com"), option("off.example.com", capture: false)], stores: stores) { true }
         recorder.requestHead(requestHead("/secret?token=1"))
         recorder.exchangeFailed(host: host, reason: "upstream_reset")
         recorder.exchangeFailed(host: "off.example.com", reason: "aborted")
         recorder.exchangeFailed(host: "unknown.example.com", reason: "aborted")
 
-        let failure = try XCTUnwrap(ProxyRecorder.recentFailures(in: defaults).first)
-        XCTAssertEqual(ProxyRecorder.recentFailures(in: defaults).count, 1)
+        XCTAssertEqual(storedFailures(in: failures).count, 1)
+        let failure = try XCTUnwrap(storedFailures(in: failures).first)
         XCTAssertEqual(failure.host, host)
         XCTAssertEqual(failure.reason, "upstream_reset")
         XCTAssertLessThan(abs(failure.date.timeIntervalSinceNow), 10)
-        let stored = try XCTUnwrap(defaults.data(forKey: ProxyRecorder.recentFailuresKey))
-        let entries = try XCTUnwrap(JSONSerialization.jsonObject(with: stored) as? [[String: Any]])
+        let stored = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: failures.fileURL)) as? [String: Any])
+        let entries = try XCTUnwrap(stored["failures"] as? [[String: Any]])
         XCTAssertEqual(entries.map { Set($0.keys) }, [["id", "host", "reason", "date"]])
 
-        ProxyRecorder.clearRecentFailures(in: defaults)
-        XCTAssertEqual(ProxyRecorder.recentFailures(in: defaults), [])
+        try ProxyRecorder.clearRecentFailures(in: failures, defaults: defaults)
+        XCTAssertEqual(storedFailures(in: failures), [])
     }
 
     func testNoFailureIsKeptWithoutConsent() throws {
-        let defaults = try makeDefaults()
-        let stores = RecordStoreProvider(defaults: defaults, open: { throw Failure.expected })
+        let (defaults, failures) = try (makeDefaults(), makeFailureLog())
+        let stores = RecordStoreProvider(defaults: defaults, open: { throw Failure.expected }, failures: failures)
         ProxyRecorder(options: [option(host)], stores: stores) { false }.exchangeFailed(host: host, reason: "aborted")
-        XCTAssertNil(defaults.object(forKey: ProxyRecorder.recentFailuresKey))
+        XCTAssertEqual(storedFailures(in: failures), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failures.fileURL.path))
     }
 
     func testOnlyTheLatestFailuresAreKeptAndChangesAreAnnounced() throws {
-        let defaults = try makeDefaults()
+        let (defaults, failures) = try (makeDefaults(), makeFailureLog())
         let posts = Counter()
         // Every change is announced, because the clock moves on by one interval each time.
         let notifier = HistoryChangeNotifier(post: { posts.increment() }, now: { posts.tick() }, schedule: { _, _ in })
-        HistoryChangeNotifier.$shared.withValue(notifier) {
+        try HistoryChangeNotifier.$shared.withValue(notifier) {
             for index in 0 ..< 60 {
-                ProxyRecorder.addFailure(.init(host: "\(index).example.com", reason: "aborted"), in: defaults)
+                ProxyRecorder.addFailure(.init(host: "\(index).example.com", reason: "aborted"), in: failures)
             }
+            let stored = storedFailures(in: failures)
             XCTAssertEqual(posts.count, 60)
-            let failures = ProxyRecorder.recentFailures(in: defaults)
-            XCTAssertEqual(failures.count, 50)
-            XCTAssertEqual(failures.first?.host, "10.example.com")
-            XCTAssertEqual(failures.last?.host, "59.example.com")
-            XCTAssertEqual(Set(failures.map(\.id)).count, 50)
+            XCTAssertEqual(stored.count, 50)
+            XCTAssertEqual(stored.first?.host, "10.example.com")
+            XCTAssertEqual(stored.last?.host, "59.example.com")
+            XCTAssertEqual(Set(stored.map(\.id)).count, 50)
 
-            ProxyRecorder.clearRecentFailures(in: defaults)
-            ProxyRecorder.clearRecentFailures(in: defaults)
+            try ProxyRecorder.clearRecentFailures(in: failures, defaults: defaults)
+            try ProxyRecorder.clearRecentFailures(in: failures, defaults: defaults)
             XCTAssertEqual(posts.count, 61)
         }
     }
@@ -221,19 +214,35 @@ public final class RecordingHealthTests: XCTestCase {
         var isOn = true
     }
 
-    /// Only used on the main thread.
-    private final class Counter: @unchecked Sendable {
-        private(set) var count = 0
-        private var now: ContinuousClock.Instant = .now
+    /// Failures are announced on their own queue.
+    private final class Counter: Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: (count: 0, now: ContinuousClock.now))
+
+        var count: Int { state.withLock { $0.count } }
 
         func increment() {
-            count += 1
+            state.withLock { $0.count += 1 }
         }
 
         func tick() -> ContinuousClock.Instant {
-            now += HistoryChangeNotifier.interval
-            return now
+            state.withLock {
+                $0.now += HistoryChangeNotifier.interval
+                return $0.now
+            }
         }
+    }
+
+    /// Failures are added on their own queue, so wait for the ones reported so far.
+    private func storedFailures(in log: CaptureFailureLog) -> [CaptureFailure] {
+        ProxyRecorder.failuresQueue.sync {}
+        return ProxyRecorder.recentFailures(in: log)
+    }
+
+    private func makeFailureLog() throws -> CaptureFailureLog {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MudmouthTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return .init(directory: directory)
     }
 
     private func exchange(_ path: String, with recorder: ProxyRecorder, written: EventLoopFuture<Void>? = nil) {

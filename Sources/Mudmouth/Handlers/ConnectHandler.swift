@@ -64,18 +64,24 @@ final class ConnectHandler: ChannelInboundHandler {
                 // Pipelined HTTP or raw bytes after decoder removal: never unwrap or forward.
                 abort(context: context)
             case .established:
+                authority.clientDataReceived()
                 // Forward data to the next channel.
                 context.fireChannelRead(data)
         }
     }
 
     func channelInactive(context: ChannelHandlerContext) {
+        // First, because closing the upstream closes this side too, and the reason of the failure would be lost.
+        context.fireChannelInactive()
         upstream?.close(promise: nil)
         upstream = nil
-        context.fireChannelInactive()
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
+        if case .established = state {
+            // A connection reset by the client may be how it rejects the certificate.
+            context.fireErrorCaught(error)
+        }
         abort(context: context)
     }
 
@@ -141,7 +147,9 @@ final class ConnectHandler: ChannelInboundHandler {
                 do {
                     let sslContext = try NIOSSLContext(configuration: configuration.tlsConfiguration)
                     let tls = try NIOSSLClientHandler(context: sslContext, serverHostname: host)
+                    let monitor = TLSHandshakeMonitor(peer: .upstream, authority: self.authority, observer: self.observer)
                     return channel.pipeline.addHandler(tls)
+                        .flatMap { channel.pipeline.addHandler(monitor) }
                         .flatMap { channel.pipeline.addHandler(HTTPRequestEncoder()) }
                         .flatMap {
                             channel.pipeline.addHandler(

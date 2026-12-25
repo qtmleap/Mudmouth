@@ -7,16 +7,44 @@
 
 import os
 
-/// Limits the exchanges that were forwarded but not saved yet. Saving runs on the main actor while traffic keeps
-/// arriving on the event loop, so without a limit a slow store would exhaust the small memory limit of the tunnel.
+/// Limits what is held in memory for recording, from the first byte of an exchange until it was saved or given up.
+/// Saving runs on the main actor while traffic keeps arriving on the event loop, so without a limit many large bodies
+/// or a slow store would exhaust the small memory limit of the tunnel.
 final class RecordingBudget: Sendable {
+    /// Finished exchanges that wait to be saved. Unfinished ones are only limited by their bytes.
     static let maxExchanges = 32
     static let maxBytes = 16 * 1_024 * 1_024
 
-    /// Must be passed to `release(_:)` exactly once.
-    struct Reservation: Sendable {
-        fileprivate let bytes: Int
-        fileprivate let refusals: Int
+    /// What one exchange holds. Everything is returned by `release()`, or at the latest when the last reference is gone.
+    final class Reservation: Sendable {
+        private let budget: RecordingBudget
+        // Only accessed while the budget is locked.
+        fileprivate nonisolated(unsafe) var bytes = 0
+        fileprivate nonisolated(unsafe) var isQueued = false
+        fileprivate nonisolated(unsafe) var isReleased = false
+        fileprivate nonisolated(unsafe) var refusals = 0
+
+        fileprivate init(budget: RecordingBudget) {
+            self.budget = budget
+        }
+
+        deinit {
+            release()
+        }
+
+        /// `false` when the bytes do not fit and must not be kept.
+        func add(bytes: Int) -> Bool {
+            budget.add(bytes, to: self)
+        }
+
+        /// Call once the exchange is finished. `false` when too many are waiting already and it must be dropped.
+        func enqueue() -> Bool {
+            budget.enqueue(self)
+        }
+
+        func release() {
+            budget.release(self)
+        }
     }
 
     private struct State {
@@ -38,28 +66,48 @@ final class RecordingBudget: Sendable {
         state.withLock { $0.exchanges }
     }
 
-    /// `nil` when the exchange does not fit and must be dropped.
-    func reserve(bytes: Int) -> Reservation? {
-        state.withLock { state in
-            guard state.exchanges < maxExchanges, bytes <= maxBytes - state.bytes else {
-                state.refusals += 1
-                return nil
-            }
-            state.exchanges += 1
-            state.bytes += bytes
-            return Reservation(bytes: bytes, refusals: state.refusals)
-        }
+    var retainedBytes: Int {
+        state.withLock { $0.bytes }
     }
 
-    func release(_ reservation: Reservation) {
-        state.withLock { state in
-            state.exchanges -= 1
-            state.bytes -= reservation.bytes
-        }
+    /// Holds nothing yet.
+    func makeReservation() -> Reservation {
+        .init(budget: self)
     }
 
-    /// Whether another exchange was dropped after this one was accepted.
+    /// Whether another finished exchange was dropped after this one was queued.
     func hasRefused(since reservation: Reservation) -> Bool {
         state.withLock { $0.refusals != reservation.refusals }
+    }
+
+    private func add(_ bytes: Int, to reservation: Reservation) -> Bool {
+        state.withLock { state in
+            guard !reservation.isReleased, bytes <= maxBytes - state.bytes else { return false }
+            state.bytes += bytes
+            reservation.bytes += bytes
+            return true
+        }
+    }
+
+    private func enqueue(_ reservation: Reservation) -> Bool {
+        state.withLock { state in
+            guard !reservation.isReleased, !reservation.isQueued, state.exchanges < maxExchanges else {
+                state.refusals += 1
+                return false
+            }
+            state.exchanges += 1
+            reservation.isQueued = true
+            reservation.refusals = state.refusals
+            return true
+        }
+    }
+
+    private func release(_ reservation: Reservation) {
+        state.withLock { state in
+            guard !reservation.isReleased else { return }
+            reservation.isReleased = true
+            state.bytes -= reservation.bytes
+            state.exchanges -= reservation.isQueued ? 1 : 0
+        }
     }
 }

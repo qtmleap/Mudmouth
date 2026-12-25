@@ -144,6 +144,7 @@ final class LocalHTTPProxy: @unchecked Sendable {
                                 observer: observer,
                             ),
                             NIOSSLServerHandler(context: serverContext),
+                            TLSHandshakeMonitor(peer: .client, authority: authority, observer: observer),
                             ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
                             HTTPResponseEncoder(),
                             HTTPHookHandler(

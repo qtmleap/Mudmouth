@@ -21,8 +21,9 @@ public protocol HTTPExchangeObserving: AnyObject {
     /// "what was actually forwarded" override this; the default reports immediately.
     func responseEnd(written: EventLoopFuture<Void>)
     /// An exchange ended without a complete response, so its connection is closing and nothing else follows for it.
-    /// Called once per unfinished exchange. `host` is the authenticated CONNECT host and `reason` a fixed category
-    /// (see `HTTPExchangeFailureReason`): neither contains a path, header, body or error text.
+    /// Called once per unfinished exchange, or once per connection when a TLS handshake failed. `host` is the
+    /// authenticated CONNECT host and `reason` a fixed category (see `HTTPExchangeFailureReason`): neither contains a
+    /// path, header, body or error text.
     /// A failed end-write is not reported here but by `written` of `responseEnd(written:)`.
     func exchangeFailed(host: String, reason: String)
 }
@@ -37,6 +38,10 @@ public enum HTTPExchangeFailureReason: String, Sendable, CaseIterable {
     case badGateway = "upstream_502"
     /// Connecting to the server timed out; the client received a 504.
     case gatewayTimeout = "upstream_504"
+    /// The client gave up the TLS handshake, usually because it does not trust the certificate of the proxy.
+    case tlsClientRejected = "tls_client_rejected"
+    /// The TLS handshake with the server failed.
+    case tlsUpstreamFailed = "tls_upstream_failed"
 }
 
 public extension HTTPExchangeObserving {

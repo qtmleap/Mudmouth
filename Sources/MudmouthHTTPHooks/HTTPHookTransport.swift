@@ -34,9 +34,14 @@ public enum HTTPHookReadHold: Sendable, Equatable {
 }
 
 /// The validated CONNECT authority of a connection. Written once by `ConnectHandler`, read by the hook handler.
-/// Both live on the same event loop, so no locking is needed.
+/// Also what the handlers of one connection must agree on to report a failed TLS handshake exactly once.
+/// All of them live on the same event loop, so no locking is needed.
 public final class HTTPHookAuthority: @unchecked Sendable {
     public private(set) var host: String?
+    /// The client sent something through the established tunnel, so it began its TLS handshake.
+    package private(set) var hasClientData = false
+    /// The failure of the whole connection was reported, so its unfinished exchanges are not reported again.
+    package private(set) var isFailureReported = false
 
     public init(host: String? = nil) {
         self.host = host?.lowercased()
@@ -44,6 +49,14 @@ public final class HTTPHookAuthority: @unchecked Sendable {
 
     public func establish(host: String) {
         self.host = host.lowercased()
+    }
+
+    package func clientDataReceived() {
+        hasClientData = true
+    }
+
+    package func failureReported() {
+        isFailureReported = true
     }
 }
 

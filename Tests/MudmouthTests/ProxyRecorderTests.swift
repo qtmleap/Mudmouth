@@ -197,7 +197,9 @@ public final class ProxyRecorderTests: XCTestCase {
             XCTAssertNotNil(store.save(message("/\(index)", size: 100)))
         }
         let context = store.container.mainContext
-        XCTAssertGreaterThan(try ProxyRecorder.pruneOldest(freeing: .max, batch: 2, in: context), 200)
+        let freed = try ProxyRecorder.pruneOldest(freeing: .max, batch: 2, in: context)
+        XCTAssertEqual(freed.records, 2)
+        XCTAssertGreaterThan(freed.bytes, 200)
         XCTAssertEqual(try paths(in: context), ["/2", "/3", "/4"])
     }
 

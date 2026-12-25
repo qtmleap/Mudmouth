@@ -98,7 +98,7 @@ extension HTTPHookHandler {
 
     /// Reports exchanges that can no longer complete, by the authenticated host only.
     func reportUnfinished(_ count: Int, reason: HTTPExchangeFailureReason) {
-        guard let observer, let host = authority.host else { return }
+        guard let observer, let host = authority.host, !authority.isFailureReported else { return }
         for _ in 0 ..< count {
             observer.exchangeFailed(host: host, reason: reason.rawValue)
         }

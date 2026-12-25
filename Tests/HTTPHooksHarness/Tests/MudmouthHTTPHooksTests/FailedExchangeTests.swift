@@ -7,6 +7,7 @@
 
 import MudmouthHTTPHooks
 import NIOCore
+import NIOEmbedded
 import NIOHTTP1
 import XCTest
 
@@ -97,6 +98,19 @@ final class FailedExchangeTests: XCTestCase {
         }
     }
 
+    /// A failed TLS handshake already explained why the connection ended, so its requests are not reported as well.
+    func testExchangesAreNotReportedAfterTheFailureOfTheConnection() throws {
+        let authority = HTTPHookAuthority(host: "api.example.com")
+        let recorder = Recorder()
+        let hook = HTTPHookHandler(authority: authority, processor: nil, observer: RecordingObserver(recorder: recorder))
+        let channel = EmbeddedChannel(handler: hook)
+        let request = Fixture.requestHead(.GET, uri: "/", hostHeader: "api.example.com", contentType: nil, contentLength: nil)
+        try channel.writeInbound(HTTPServerRequestPart.head(request))
+        authority.failureReported()
+        _ = try channel.finish(acceptAlreadyClosed: true)
+        XCTAssertEqual(recorder.matching(prefix: "obs:failed"), [])
+    }
+
     /// Existing observers need not implement the callback.
     func testReportingIsOptional() {
         final class Minimal: HTTPExchangeObserving {
@@ -107,6 +121,8 @@ final class FailedExchangeTests: XCTestCase {
             func responseEnd() {}
         }
         Minimal().exchangeFailed(host: "api.example.com", reason: HTTPExchangeFailureReason.aborted.rawValue)
-        XCTAssertEqual(HTTPExchangeFailureReason.allCases.map(\.rawValue), ["aborted", "upstream_reset", "upstream_502", "upstream_504"])
+        XCTAssertEqual(HTTPExchangeFailureReason.allCases.map(\.rawValue), [
+            "aborted", "upstream_reset", "upstream_502", "upstream_504", "tls_client_rejected", "tls_upstream_failed",
+        ])
     }
 }

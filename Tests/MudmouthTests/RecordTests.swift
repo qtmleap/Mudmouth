@@ -95,7 +95,7 @@ public final class RecordTests: XCTestCase {
         try insertRecords(5, host: "a.example.com", in: context)
         try insertRecords(5, host: "b.example.com", in: context)
 
-        try ProxyRecorder.pruneHistory(forHost: "a.example.com", keeping: 3, in: context)
+        XCTAssertFalse(try ProxyRecorder.pruneHistory(forHost: "a.example.com", keeping: 3, in: context))
 
         XCTAssertEqual(try paths(host: "a.example.com", in: context), ["/2", "/3", "/4"])
         XCTAssertEqual(try paths(host: "b.example.com", in: context), ["/0", "/1", "/2", "/3", "/4"])
@@ -110,7 +110,7 @@ public final class RecordTests: XCTestCase {
         let context = container.mainContext
         try insertRecords(3, host: "a.example.com", in: context)
 
-        try ProxyRecorder.pruneHistory(forHost: "a.example.com", keeping: 3, in: context)
+        XCTAssertFalse(try ProxyRecorder.pruneHistory(forHost: "a.example.com", keeping: 3, in: context))
 
         XCTAssertEqual(try paths(host: "a.example.com", in: context), ["/0", "/1", "/2"])
         XCTAssertEqual(ProxyRecorder.maxRecordsPerHost, 500)
@@ -121,11 +121,11 @@ public final class RecordTests: XCTestCase {
         let context = container.mainContext
         try insertRecords(6, host: "a.example.com", in: context)
 
-        try ProxyRecorder.pruneHistory(forHost: "a.example.com", keeping: 1, batch: 2, in: context)
+        XCTAssertTrue(try ProxyRecorder.pruneHistory(forHost: "a.example.com", keeping: 1, batch: 2, in: context))
         XCTAssertEqual(try paths(host: "a.example.com", in: context), ["/2", "/3", "/4", "/5"])
 
-        for _ in 0 ..< 3 {
-            try ProxyRecorder.pruneHistory(forHost: "a.example.com", keeping: 1, batch: 2, in: context)
+        for hasMore in [true, false, false] {
+            XCTAssertEqual(try ProxyRecorder.pruneHistory(forHost: "a.example.com", keeping: 1, batch: 2, in: context), hasMore)
         }
         XCTAssertEqual(try paths(host: "a.example.com", in: context), ["/5"])
     }
