@@ -105,7 +105,9 @@ public struct ConfigurationView: View {
                     Label(NSLocalizedString("LABEL_DOWNLOAD_CERT", bundle: .module, comment: ""), systemImage: "square.and.arrow.down.fill")
                 })
                 Button(action: {
-                    UIApplication.shared.open(URL(string: "App-prefs:General&path=ManagedConfigurationList/VPN")!)
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
                 }, label: {
                     LabeledContent(content: {
                         CheckStatus(manager.isVerified)
@@ -114,7 +116,9 @@ public struct ConfigurationView: View {
                     })
                 })
                 Button(action: {
-                    UIApplication.shared.open(URL(string: "App-prefs:General&path=About/CERT_TRUST_SETTINGS")!)
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
                 }, label: {
                     LabeledContent(content: {
                         CheckStatus(manager.isTrusted)

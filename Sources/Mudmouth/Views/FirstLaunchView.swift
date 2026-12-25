@@ -390,17 +390,13 @@ extension FirstLaunchView {
                 .disabled(isDownloading)
                 nextButton(prominent: false)
             case 4:
-                Button(action: {
-                    UIApplication.shared.open(URL(string: "App-prefs:General&path=ManagedConfigurationList/VPN")!)
-                }, label: {
+                Button(action: openAppSettings, label: {
                     actionLabel("BUTTON_OPEN_VPN_SETTINGS")
                 })
                 .buttonStyle(.borderedProminent)
                 nextButton(prominent: false)
             case 5:
-                Button(action: {
-                    UIApplication.shared.open(URL(string: "App-prefs:General&path=About/CERT_TRUST_SETTINGS")!)
-                }, label: {
+                Button(action: openAppSettings, label: {
                     actionLabel("BUTTON_TRUST_CERTIFICATE")
                 })
                 .buttonStyle(.borderedProminent)
