@@ -55,7 +55,7 @@ jobs:
       - name: Build the iOS Swift package and its tests
         run: |
           xcodebuild -version
-          xcodebuild build-for-testing -scheme Mudmouth \
+          xcodebuild build-for-testing -scheme Mudmouth-Package \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/MudmouthDerivedData" \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/MudmouthSourcePackages" \
@@ -85,7 +85,7 @@ jobs:
       # Interceptor's CI only covers app integration, so the package's own unit tests run here.
       - name: Run MudmouthTests
         run: |
-          xcodebuild test -scheme Mudmouth \
+          xcodebuild test -scheme Mudmouth-Package \
             -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
             -destination-timeout 120 \
             -derivedDataPath "$RUNNER_TEMP/MudmouthDerivedData" \
