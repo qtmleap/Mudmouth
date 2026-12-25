@@ -64,6 +64,8 @@ let package = Package(
             dependencies: [
                 "Mudmouth",
                 .product(name: "X509", package: "swift-certificates"),
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
             ],
         ),
     ],

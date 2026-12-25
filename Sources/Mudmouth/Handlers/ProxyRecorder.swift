@@ -23,6 +23,11 @@ final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     /// or one seen without capture authorization, so later responses never pair with the wrong request.
     private var queues: Deque<HTTP.MessageContainer?> = []
 
+    /// Records kept for each host. Older ones are deleted when a new exchange is saved.
+    static let maxRecordsPerHost = 500
+    /// Bounds the work done for one exchange when an existing history is far over the limit.
+    static let maxPrunedPerSave = 32
+
     init(options: [ProxyOption] = []) {
         self.options = options
     }
@@ -64,6 +69,29 @@ final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
         written.whenSuccess { [self] in persist(queue) }
     }
 
+    /// Deletes the oldest records of a host beyond `limit`, at most `batch` of them.
+    static func pruneHistory(
+        forHost host: String,
+        keeping limit: Int = maxRecordsPerHost,
+        batch: Int = maxPrunedPerSave,
+        in context: ModelContext,
+    ) throws {
+        let predicate = #Predicate<Record> { $0.request.host == host }
+        let excess = try context.fetchCount(FetchDescriptor<Record>(predicate: predicate)) - limit
+        guard excess > 0 else { return }
+        var descriptor = FetchDescriptor<Record>(predicate: predicate, sortBy: [SortDescriptor(\Record.capturedAt)])
+        descriptor.fetchLimit = min(excess, batch)
+        for record in try context.fetch(descriptor) {
+            // Delete the messages explicitly too: they hold the captured secrets and must not be orphaned.
+            let (request, response) = (record.request, record.response)
+            context.delete(record)
+            context.delete(request)
+            context.delete(response)
+            // Deleting loads both bodies, so save each one to avoid holding several in memory.
+            try context.save()
+        }
+    }
+
     private func persist(_ queue: HTTP.MessageContainer) {
         guard CaptureAuthorization.isGranted,
               let option = options.first(where: { $0.capture && $0.host == queue.request.host }) else { return }
@@ -80,6 +108,8 @@ final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
                 context.insert(RecordGroup(host: host, records: [record]))
             }
             do { try context.save() } catch { return }
+            // The new record is already saved, so a failed prune is simply retried with the next exchange.
+            do { try Self.pruneHistory(forHost: host, in: context) } catch { context.rollback() }
             guard CaptureAuthorization.isGranted, option.notify,
                   let path = URL(string: queue.request.path)?.path,
                   option.targets(keyPath: \.notify).contains(path) else { return }

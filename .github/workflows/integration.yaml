@@ -8,9 +8,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
       - name: Install commitlint
@@ -30,7 +30,7 @@ jobs:
     if: github.event.action != 'closed' || github.event.pull_request.merged != true
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Install pinned lint tools
         run: |
           mkdir -p "$RUNNER_TEMP/lint-tools"
@@ -45,29 +45,60 @@ jobs:
       - name: Run SwiftFormat in lint mode
         run: |
           swiftformat . --lint
-  ios-build:
-    name: iOS package build (Xcode 27)
+  ios-test:
+    name: iOS package build and tests (Xcode 27)
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-      - name: Build the iOS Swift package
+        uses: actions/checkout@v7
+      - name: Build the iOS Swift package and its tests
         run: |
           xcodebuild -version
-          xcodebuild build -scheme Mudmouth \
+          xcodebuild build-for-testing -scheme Mudmouth \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/MudmouthDerivedData" \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/MudmouthSourcePackages" \
             -onlyUsePackageVersionsFromResolvedFile \
             -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO
-      # Interceptor's CI pins this package revision and runs app integration tests.
+      - name: Select an iPhone simulator
+        run: |
+          xcrun simctl list devices available --json > "$RUNNER_TEMP/simulators.json"
+          udid=$(python3 - "$RUNNER_TEMP/simulators.json" <<'PY'
+          import json, re, sys
+          devices = json.load(open(sys.argv[1]))["devices"]
+          found = []
+          for runtime, entries in devices.items():
+              # Device-specific runtimes carry a suffix after the version.
+              match = re.search(r"\.iOS-(\d+(?:-\d+)*)", runtime)
+              if not match:
+                  continue
+              version = tuple(map(int, match[1].split("-")))
+              found += [(version, d["udid"]) for d in entries if version >= (17,) and d["name"].startswith("iPhone")]
+          if not found:
+              raise SystemExit("No available iPhone simulator running iOS 17 or later")
+          print(max(found)[1])
+          PY
+          )
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+          xcrun simctl bootstatus "$udid" -b
+      # Interceptor's CI only covers app integration, so the package's own unit tests run here.
+      - name: Run MudmouthTests
+        run: |
+          xcodebuild test-without-building -scheme Mudmouth \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -destination-timeout 120 \
+            -derivedDataPath "$RUNNER_TEMP/MudmouthDerivedData" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/MudmouthSourcePackages" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -skipPackagePluginValidation \
+            -only-testing:MudmouthTests
   http-hooks:
     name: HTTP hook transport tests
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Test the pure NIO transport
         run: |
           swift --version

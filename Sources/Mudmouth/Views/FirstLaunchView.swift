@@ -128,12 +128,14 @@ public struct FirstLaunchView: View {
     @State private var notificationRequestID = 0
     @State private var notificationTask: Task<Void, Never>?
     @State private var notificationError: String?
+    @State private var isStartingCapture = false
     private let flow: Flow
+    private let startCapture: (@MainActor () async throws -> Void)?
     private let proxy: X509Proxy = .default
 
     var isEnabled: Bool {
         #if targetEnvironment(simulator)
-        return true
+        true
         #else
         switch selection {
             // Installing a traffic source and enabling notifications are optional.
@@ -171,8 +173,11 @@ public struct FirstLaunchView: View {
         flow.pages.count
     }
 
-    public init(flow: Flow = .full) {
+    /// - Parameter startCapture: Starts the tunnel with the hosts the user configured.
+    ///   When `nil` (previews), the activate button is disabled: there is no built-in host list to fall back to.
+    public init(flow: Flow = .full, startCapture: (@MainActor () async throws -> Void)? = nil) {
         self.flow = flow
+        self.startCapture = startCapture
         _selection = State(initialValue: flow.pages.lowerBound)
     }
 
@@ -300,6 +305,23 @@ extension FirstLaunchView {
         }
     }
 
+    // MARK: - Capture
+
+    private func activateCapture() {
+        guard let startCapture, !isStartingCapture else { return }
+        isStartingCapture = true
+        Task { @MainActor in
+            defer { isStartingCapture = false }
+            do {
+                try await startCapture()
+            } catch {
+                // The page may have been left while the tunnel was starting.
+                guard isActive, selection == 7 else { return }
+                setupError = error.localizedDescription
+            }
+        }
+    }
+
     private func openAppSettings() {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
         UIApplication.shared.open(url)
@@ -412,14 +434,11 @@ extension FirstLaunchView {
                 .buttonStyle(.borderedProminent)
                 nextButton(prominent: false)
             case 7:
-                Button(action: {
-                    Task(priority: .background, operation: {
-                        try await mudmouth.startVPNTunnel()
-                    })
-                }, label: {
+                Button(action: activateCapture, label: {
                     actionLabel("BUTTON_ACTIVATE_VPN")
                 })
                 .buttonStyle(.borderedProminent)
+                .disabled(startCapture == nil || isStartingCapture)
                 if !isLastPage {
                     nextButton(prominent: false)
                 }

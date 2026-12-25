@@ -2,11 +2,12 @@ import Foundation
 
 /// Shared by the containing app and its packet tunnel. Missing or obsolete consent fails closed.
 public enum CaptureAuthorization {
-    public static let version = 1
+    /// Bump whenever the disclosure changes, so existing users consent again. 2: plugin data sharing.
+    public static let version: Int = 2
     public static let key = "CaptureConsentVersion"
-    public static var defaults: UserDefaults {
-        UserDefaults(suiteName: "group.jp.qleap.intrcptr")!
-    }
+    /// Read several times per proxied exchange, so the suite is opened only once.
+    /// `UserDefaults` is documented as thread-safe but is not annotated `Sendable`.
+    public nonisolated(unsafe) static let defaults: UserDefaults = .init(suiteName: "group.jp.qleap.intrcptr") ?? .standard
 
     public enum Failure: Error { case consentRequired }
 

@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import Gzip
 import NIOCore
 import NIOHTTP1
 import SwiftData
@@ -139,30 +140,17 @@ public enum HTTP {
         }
 
         func add(_ buffer: ByteBuffer) {
+            guard let chunk = HTTP.recordableBytes(of: buffer, recorded: data?.count ?? 0) else { return }
             if data == nil {
-                data = buffer.data
+                data = chunk
             } else {
-                data?.append(contentsOf: buffer.data)
+                data?.append(chunk)
             }
         }
 
         /// リクエストのCookie
         public var cookies: HTTP.Parameters {
-            guard let cookie: String = headers.values.first(where: { $0.key.lowercased() == "cookie" })?.value
-            else {
-                return .init([])
-            }
-            return .init(cookie
-                .split(separator: ";")
-                .compactMap { component in
-                    let components: [String] = component.split(separator: "=", maxSplits: 1).map(String.init).map { $0.trimmingCharacters(in: .whitespaces) }
-                    return components.count == 2 ? .init(key: components[0], value: components[1]) : .init(key: components[0], value: "true")
-                }
-                .reduce(into: [String: HTTP.Parameter]()) { result, cookie in
-                    result[cookie.key] = cookie
-                }
-                .values
-                .sorted(by: { $0.key < $1.key }))
+            HTTP.cookies(from: headers.values.first(where: { $0.key.lowercased() == "cookie" })?.value)
         }
     }
 
@@ -184,31 +172,46 @@ public enum HTTP {
         }
 
         func add(_ buffer: ByteBuffer) {
+            guard let chunk = HTTP.recordableBytes(of: buffer, recorded: data?.count ?? 0) else { return }
             if data == nil {
-                data = buffer.data
+                data = chunk
             } else {
-                data?.append(contentsOf: buffer.data)
+                data?.append(chunk)
             }
         }
 
         /// レスポンスのCookie
         public var cookies: HTTP.Parameters {
-            guard let cookie: String = headers.values.first(where: { $0.key.lowercased() == "set-cookie" })?.value
-            else {
-                return .init([])
-            }
-            return .init(cookie
-                .split(separator: ";")
-                .compactMap { component in
-                    let components: [String] = component.split(separator: "=", maxSplits: 1).map(String.init).map { $0.trimmingCharacters(in: .whitespaces) }
-                    return components.count == 2 ? .init(key: components[0], value: components[1]) : .init(key: components[0], value: "true")
-                }
-                .reduce(into: [String: HTTP.Parameter]()) { result, cookie in
-                    result[cookie.key] = cookie
-                }
-                .values
-                .sorted(by: { $0.key < $1.key }))
+            HTTP.cookies(from: headers.values.first(where: { $0.key.lowercased() == "set-cookie" })?.value)
         }
+    }
+}
+
+extension HTTP {
+    /// Upper bound of each recorded request or response body. The packet tunnel has a small memory limit,
+    /// so the rest of a larger body is forwarded but not recorded.
+    static let maxRecordedBodySize = 2 * 1_024 * 1_024
+
+    /// The leading bytes of `buffer` that still fit in the recorded body, or `nil` once it is full.
+    static func recordableBytes(of buffer: ByteBuffer, recorded: Int) -> Data? {
+        let remaining = maxRecordedBodySize - recorded
+        guard remaining > 0 else { return nil }
+        return Data(buffer.readableBytesView.prefix(remaining))
+    }
+
+    /// Parses a `Cookie` or `Set-Cookie` value. The last value of a repeated name wins.
+    /// Segments without a name are ignored, `name=` keeps its empty value,
+    /// and attributes without `=` (`Secure`, `HttpOnly`) are reported as `true`.
+    static func cookies(from header: String?) -> Parameters {
+        var values: [String: Parameter] = [:]
+        for segment in (header ?? "").split(separator: ";") {
+            let pieces = segment
+                .split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard let key = pieces.first, !key.isEmpty else { continue }
+            values[key] = .init(key: key, value: pieces.count > 1 ? pieces[1] : "true")
+        }
+        return .init(values.values.sorted(by: { $0.key < $1.key }))
     }
 }
 

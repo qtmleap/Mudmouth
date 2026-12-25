@@ -54,22 +54,6 @@ public final class Mudmouth {
     private var timer: Timer?
     private var status: NEVPNStatus = .invalid
 
-    private var options: [ProxyOption] = [
-        .init(host: "api.accounts.nintendo.com", paths: []),
-        .init(host: "api-lp1.znc.srv.nintendo.net", paths: []),
-        .init(host: "api.lp1.usagi.srv.nintendo.net", paths: []),
-        .init(host: "api.lp1.av5ja.srv.nintendo.net", paths: [
-            .init(path: "/api/bullet_tokens"),
-        ]),
-        .init(host: "api.lp1.87abc152.srv.nintendo.net", paths: []),
-        .init(host: "accounts.nintendo.com", paths: []),
-        .init(host: "app.splatoon2.nintendo.net", paths: [
-            .init(path: "/"),
-        ]),
-        .init(host: "app.smashbros.nintendo.net", paths: []),
-        .init(host: "web.sd.lp1.acbaa.srv.nintendo.net", paths: []),
-    ]
-
     /// Nintendo Switch Appがインストールされているかどうか
     /// NOTE: 一度アプリがバックグラウンドになるので、フォアグラウンドになったときにチェックすれば良い
     private(set) var isAPPInstalled: Bool = false {
@@ -153,12 +137,8 @@ public final class Mudmouth {
         await UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
     }
 
-    /// デフォルト設定でVPNトンネルを開始する
-    func startVPNTunnel() async throws {
-        try await startVPNTunnel(options: options)
-    }
-
     /// VPNトンネルを開始する
+    /// - Parameter options: キャプチャ対象。既定値はなく、必ず利用者が設定したホストを呼び出し側から渡す
     public func startVPNTunnel(options: [ProxyOption]) async throws {
         try CaptureAuthorization.requireConsent()
         SwiftyLogger.debug("Interceptor: Starting VPN Tunnel")
@@ -356,7 +336,7 @@ extension Mudmouth {
         guard let caCertificate = certificate else {
             return false
         }
-        let probeHost = Self.trustProbeHost(for: caCertificate, preferredHosts: options.map(\.host))
+        let probeHost = Self.trustProbeHost(for: caCertificate)
         guard let keyPair = try? generateSiteKeyPair(hosts: [probeHost]),
               let certificate = SecCertificateCreateWithData(nil, keyPair.certificate.derRepresentation as CFData)
         else {

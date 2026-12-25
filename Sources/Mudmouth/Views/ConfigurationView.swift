@@ -29,9 +29,15 @@ public struct ConfigurationView: View {
     @State private var isPresented: Bool = false
     @State private var isEnabled: Bool = false
     @State private var contentId: ContentId = .SP2
+    @State private var setupError: String?
     private var proxy: X509Proxy = .default
+    private let startCapture: (@MainActor () async throws -> Void)?
 
-    public init() {}
+    /// - Parameter startCapture: Starts the tunnel with the hosts the user configured.
+    ///   When `nil`, the VPN toggle is disabled: there is no built-in host list to fall back to.
+    public init(startCapture: (@MainActor () async throws -> Void)? = nil) {
+        self.startCapture = startCapture
+    }
 
     public var body: some View {
         Form(content: {
@@ -88,6 +94,7 @@ public struct ConfigurationView: View {
                 Toggle(isOn: $isEnabled, label: {
                     Text(NSLocalizedString("LABEL_TOGGLE_VPN", bundle: .module, comment: ""))
                 })
+                .disabled(startCapture == nil)
             }, header: {
                 Text("HEADER_VPN", bundle: .module)
             }, footer: {
@@ -153,10 +160,26 @@ public struct ConfigurationView: View {
             })
         })
         .onChange(of: isEnabled, perform: { value in
-            Task(priority: .background, operation: {
-                value ? try await manager.startVPNTunnel() : try await manager.stopVPNTunnel()
-            })
+            guard value else {
+                manager.stopVPNTunnel()
+                return
+            }
+            Task { @MainActor in
+                do {
+                    try await startCapture?()
+                } catch {
+                    setupError = error.localizedDescription
+                    isEnabled = false
+                }
+            }
         })
+        .alert(Text("TITLE_SETUP_ERROR", bundle: .module), isPresented: Binding(get: { setupError != nil }, set: {
+            if !$0 {
+                setupError = nil
+            }
+        })) {
+            Button(role: .cancel, action: { setupError = nil }, label: { Text("BUTTON_OK", bundle: .module) })
+        } message: { Text(verbatim: setupError ?? "") }
         .sheet(isPresented: $isPresented, content: {
             SafariView(url: proxy.url)
                 .onAppear(perform: {
