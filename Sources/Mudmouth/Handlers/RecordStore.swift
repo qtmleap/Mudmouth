@@ -31,6 +31,9 @@ final class RecordStore {
     private let operations: Operations
     private let maxTotalBytes: Int
     private let lockURL: URL?
+    /// Seconds to wait for the lock. The wait blocks the main actor, which stopping the tunnel needs as well, so it must end
+    /// even when the holder of the lock never finishes.
+    private let lockTimeout: TimeInterval
     private let followUpDelay: Duration
     private var followUp: Task<Void, Never>?
     /// Not reduced by deletions made elsewhere (host limit, the app), so it is recounted before pruning.
@@ -46,6 +49,7 @@ final class RecordStore {
         maxTotalBytes: Int = ProxyRecorder.maxTotalRecordedBytes,
         operations: Operations = .init(),
         lockURL: URL? = nil,
+        lockTimeout: TimeInterval = 5.0,
         followUpDelay: Duration = .milliseconds(50),
     ) {
         self.followUpDelay = followUpDelay
@@ -54,6 +58,7 @@ final class RecordStore {
         self.maxTotalBytes = maxTotalBytes
         self.operations = operations
         self.lockURL = lockURL
+        self.lockTimeout = lockTimeout
     }
 
     /// `nil` when the history cannot be opened: the tunnel then forwards traffic without recording it.
@@ -69,13 +74,14 @@ final class RecordStore {
         }
     }
 
-    /// Saves one exchange and returns its record ID, or `nil` after flagging why it was not recorded.
+    /// Saves one exchange and returns its record ID, or `nil` after flagging why it was not recorded. An exchange is lost
+    /// when the lock stays taken for longer than `lockTimeout`.
     func save(_ message: HTTP.MessageContainer) -> UUID? {
         let host = message.request.host
         let bytes = message.request.storedByteCount + message.response.storedByteCount
         do {
             // Covers pruning too: the app may be deleting the same oldest records.
-            let saved = try SharedStoreLock.withLock(lockURL: lockURL) {
+            let saved = try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) {
                 saveLocked(message).map { id in
                     unprunedHosts.insert(host)
                     return (id: id, retention: enforceLimits(adding: bytes))
@@ -162,6 +168,7 @@ final class RecordStore {
 
     /// Continues until every limit is met, even if no further exchange arrives. The lock is free between two passes, so
     /// the app is not kept waiting. This ends, because more is only expected after a pass that deleted or measured something.
+    /// A pass that fails or cannot get the lock in time also ends it, and the next exchange tries again.
     private func scheduleFollowUp() {
         guard followUp == nil else { return }
         followUp = Task { [weak self, followUpDelay] in
@@ -175,7 +182,7 @@ final class RecordStore {
     /// Returns whether another pass is needed.
     private func runFollowUp() -> Bool {
         do {
-            let retention = try SharedStoreLock.withLock(lockURL: lockURL) { enforceLimits(adding: 0) }
+            let retention = try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) { enforceLimits(adding: 0) }
             if retention.isFailed {
                 ProxyRecorder.setRecordingError(.retentionFailed, in: defaults)
             }

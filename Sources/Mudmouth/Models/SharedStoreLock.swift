@@ -56,11 +56,11 @@ public enum SharedStoreLock {
 
     /// `flock` has no deadline of its own, so a free lock is looked for every 10 milliseconds, and at least once.
     private static func acquire(_ descriptor: Int32, timeout: TimeInterval) throws {
-        // Not a `Date`, which jumps when the clock is set.
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        // Not a `Date`, which jumps when the clock is set. Compared in seconds, because a `Duration` cannot be infinite.
+        let start = ContinuousClock.now
         while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
             guard errno == EWOULDBLOCK || errno == EINTR else { throw lastError() }
-            guard ProcessInfo.processInfo.systemUptime < deadline else { throw SharedStoreLockError.lockTimeout }
+            guard start.duration(to: .now) / .seconds(1) < timeout else { throw SharedStoreLockError.lockTimeout }
             usleep(10_000)
         }
     }

@@ -48,20 +48,18 @@ public final class SharedStoreLockTests: XCTestCase {
 
     func testWaitingForATakenLockTimesOut() throws {
         let lockURL = try makeDirectory().appendingPathComponent("test.lock")
-        let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        let descriptor = try takeLock(at: lockURL)
         defer { close(descriptor) }
-        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
 
         for timeout in [0.1, 0, -1] {
-            let start = ProcessInfo.processInfo.systemUptime
+            let start = ContinuousClock.now
             XCTAssertThrowsError(
                 try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout) { XCTFail("Must not run") },
             ) { error in
                 XCTAssertEqual(error as? SharedStoreLockError, .lockTimeout)
                 XCTAssertNotEqual(error.localizedDescription, "ERROR_SHARED_STORE_LOCK_TIMEOUT")
             }
-            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let elapsed = start.duration(to: .now) / .seconds(1)
             XCTAssertGreaterThanOrEqual(elapsed, max(0, timeout))
             XCTAssertLessThan(elapsed, 2)
         }
@@ -70,6 +68,67 @@ public final class SharedStoreLockTests: XCTestCase {
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { flock(descriptor, LOCK_UN) }
         XCTAssertEqual(try SharedStoreLock.withLock(lockURL: lockURL, timeout: 10) { 42 }, 42)
         XCTAssertEqual(try SharedStoreLock.withLock(lockURL: lockURL, timeout: 0) { 42 }, 42)
+    }
+
+    /// Values that do not fit in a `Duration` wait as well.
+    func testAnUnlimitedTimeoutWaitsForTheLock() throws {
+        let lockURL = try makeDirectory().appendingPathComponent("test.lock")
+        for timeout in [TimeInterval.infinity, .greatestFiniteMagnitude] {
+            let descriptor = try takeLock(at: lockURL)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { close(descriptor) }
+            XCTAssertEqual(try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout) { 42 }, 42)
+        }
+    }
+
+    func testSavingGivesUpWhileTheLockStaysTaken() throws {
+        let stores = try makeStores(lockTimeout: 0.1)
+        let descriptor = try takeLock(at: stores.lockURL)
+        defer { close(descriptor) }
+
+        let start = ContinuousClock.now
+        XCTAssertNil(stores.tunnel.save(message("/lost")))
+        let elapsed = start.duration(to: .now)
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(100))
+        XCTAssertLessThan(elapsed, .seconds(2))
+        XCTAssertEqual(ProxyRecorder.lastRecordingError(in: stores.defaults), "save_failed")
+        try assertConsistent(at: stores.url, paths: [])
+
+        // Nothing of the lost exchange is left behind to be saved with the next one.
+        XCTAssertEqual(flock(descriptor, LOCK_UN), 0)
+        XCTAssertNotNil(stores.tunnel.save(message("/next")))
+        XCTAssertNil(ProxyRecorder.lastRecordingError(in: stores.defaults))
+        try assertConsistent(at: stores.url, paths: ["/next"])
+    }
+
+    func testFollowUpPruningGivesUpWhileTheLockStaysTaken() async throws {
+        let passes = OSAllocatedUnfairLock(initialState: 0)
+        var operations = RecordStore.Operations()
+        operations.pruneHost = { _, _ in
+            passes.withLock { passes in
+                passes += 1
+                return passes == 1
+            }
+        }
+        let stores = try makeStores(operations: operations, lockTimeout: 0.1)
+        XCTAssertNotNil(stores.tunnel.save(message("/first")))
+        XCTAssertNil(ProxyRecorder.lastRecordingError(in: stores.defaults))
+        // The follow-up is on the main actor too, so it cannot start before this test suspends.
+        let descriptor = try takeLock(at: stores.lockURL)
+        defer { close(descriptor) }
+
+        let start = ContinuousClock.now
+        while ProxyRecorder.lastRecordingError(in: stores.defaults) == nil, start.duration(to: .now) < .seconds(5) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+        XCTAssertEqual(ProxyRecorder.lastRecordingError(in: stores.defaults), "retention_failed")
+        XCTAssertEqual(passes.withLock { $0 }, 1)
+
+        // The host is still known to be over its limit, so the next exchange continues.
+        XCTAssertEqual(flock(descriptor, LOCK_UN), 0)
+        XCTAssertNotNil(stores.tunnel.save(message("/other", host: "other.example.com")))
+        XCTAssertEqual(passes.withLock { $0 }, 3)
+        XCTAssertNil(ProxyRecorder.lastRecordingError(in: stores.defaults))
     }
 
     func testTheDefaultLockIsNeverSubstituted() throws {
@@ -152,18 +211,39 @@ public final class SharedStoreLockTests: XCTestCase {
     private struct Stores {
         let url: URL
         let lockURL: URL
+        let defaults: UserDefaults
         let tunnel: RecordStore
         let app: ModelContainer
     }
 
-    private func makeStores(maxTotalBytes: Int = ProxyRecorder.maxTotalRecordedBytes) throws -> Stores {
+    private func makeStores(
+        maxTotalBytes: Int = ProxyRecorder.maxTotalRecordedBytes,
+        operations: RecordStore.Operations = .init(),
+        lockTimeout: TimeInterval = 5,
+    ) throws -> Stores {
+        let suite = "MudmouthTests.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let directory = try makeDirectory()
         let url = directory.appendingPathComponent("Mudmouth.sqlite")
         let lockURL = directory.appendingPathComponent("test.lock")
         let tunnel = try RecordStore(
-            container: ModelContainer.open(at: url), defaults: .init(), maxTotalBytes: maxTotalBytes, lockURL: lockURL,
+            container: ModelContainer.open(at: url),
+            defaults: defaults,
+            maxTotalBytes: maxTotalBytes,
+            operations: operations,
+            lockURL: lockURL,
+            lockTimeout: lockTimeout,
         )
-        return try .init(url: url, lockURL: lockURL, tunnel: tunnel, app: ModelContainer.open(at: url))
+        return try .init(url: url, lockURL: lockURL, defaults: defaults, tunnel: tunnel, app: ModelContainer.open(at: url))
+    }
+
+    /// Keeps the lock taken, like another process would, until the returned descriptor is unlocked or closed.
+    private func takeLock(at lockURL: URL) throws -> Int32 {
+        let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        return descriptor
     }
 
     /// One batch of what the app does when the history is cleared.
