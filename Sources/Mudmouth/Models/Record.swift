@@ -6,7 +6,6 @@
 //
 
 import Foundation
-import Gzip
 import NIOCore
 import NIOHTTP1
 import SwiftData
@@ -36,6 +35,9 @@ public final class Record: Identifiable {
     public var request: HTTP.Request
     @Relationship(deleteRule: .cascade)
     public var response: HTTP.Response
+    /// Header and body bytes of both messages, so the history size is known without loading any body.
+    /// `0` marks a record saved before this was tracked.
+    var storedByteCount: Int = 0
 
     init(container: HTTP.MessageContainer) {
         id = .init()
@@ -43,6 +45,7 @@ public final class Record: Identifiable {
         path = container.request.path
         request = container.request
         response = container.response
+        storedByteCount = container.request.storedByteCount + container.response.storedByteCount
     }
 
     init(method: HTTPMethod, path: String, request: HTTP.Request, response: HTTP.Response) {
@@ -51,6 +54,7 @@ public final class Record: Identifiable {
         self.path = path
         self.request = request
         self.response = response
+        storedByteCount = request.storedByteCount + response.storedByteCount
     }
 
     public var queries: HTTP.Parameters {
@@ -77,6 +81,17 @@ public final class Record: Identifiable {
 
     public var cookies: HTTP.Parameters {
         request.cookies
+    }
+}
+
+/// One header line exactly as received, so repeated names and their order survive.
+public struct HeaderField: Codable, Sendable, Equatable, Hashable {
+    public let name: String
+    public let value: String
+
+    public init(name: String, value: String) {
+        self.name = name
+        self.value = value
     }
 }
 
@@ -128,6 +143,10 @@ public enum HTTP {
         public var header: Data
         public var method: String
         public var data: Data?
+        /// JSON-encoded `[HeaderField]`; `nil` on records saved before ordered headers were kept.
+        public var rawHeadersData: Data?
+        /// The body was longer than what is recorded in `data`.
+        public var isBodyTruncated: Bool = false
 
         init(head: HTTPRequestHead) {
             id = .init()
@@ -137,15 +156,29 @@ public enum HTTP {
             method = head.method.rawValue
             header = head.headers.data
             data = nil
+            rawHeadersData = head.headers.fieldsData
         }
 
         func add(_ buffer: ByteBuffer) {
-            guard let chunk = HTTP.recordableBytes(of: buffer, recorded: data?.count ?? 0) else { return }
+            let chunk = HTTP.recordableBytes(of: buffer, recorded: data?.count ?? 0)
+            if buffer.readableBytes > chunk?.count ?? 0 {
+                isBodyTruncated = true
+            }
+            guard let chunk else { return }
             if data == nil {
                 data = chunk
             } else {
                 data?.append(chunk)
             }
+        }
+
+        /// Every header line in the order it was received.
+        public var orderedHeaders: [HeaderField] {
+            HTTP.fields(from: rawHeadersData) ?? headers.fields
+        }
+
+        var storedByteCount: Int {
+            header.count + (rawHeadersData?.count ?? 0) + (data?.count ?? 0)
         }
 
         /// リクエストのCookie
@@ -162,6 +195,10 @@ public enum HTTP {
         public var data: Data?
         public var code: UInt
         public var phrase: String
+        /// JSON-encoded `[HeaderField]`; `nil` on records saved before ordered headers were kept.
+        public var rawHeadersData: Data?
+        /// The body was longer than what is recorded in `data`.
+        public var isBodyTruncated: Bool = false
 
         init(head: HTTPResponseHead) {
             id = .init()
@@ -169,10 +206,15 @@ public enum HTTP {
             phrase = head.status.reasonPhrase
             header = head.headers.data
             data = nil
+            rawHeadersData = head.headers.fieldsData
         }
 
         func add(_ buffer: ByteBuffer) {
-            guard let chunk = HTTP.recordableBytes(of: buffer, recorded: data?.count ?? 0) else { return }
+            let chunk = HTTP.recordableBytes(of: buffer, recorded: data?.count ?? 0)
+            if buffer.readableBytes > chunk?.count ?? 0 {
+                isBodyTruncated = true
+            }
+            guard let chunk else { return }
             if data == nil {
                 data = chunk
             } else {
@@ -180,9 +222,21 @@ public enum HTTP {
             }
         }
 
+        /// Every header line in the order it was received.
+        public var orderedHeaders: [HeaderField] {
+            HTTP.fields(from: rawHeadersData) ?? headers.fields
+        }
+
+        var storedByteCount: Int {
+            header.count + (rawHeadersData?.count ?? 0) + (data?.count ?? 0)
+        }
+
         /// レスポンスのCookie
         public var cookies: HTTP.Parameters {
-            HTTP.cookies(from: headers.values.first(where: { $0.key.lowercased() == "set-cookie" })?.value)
+            guard let fields = HTTP.fields(from: rawHeadersData) else {
+                return HTTP.mergedSetCookies(from: headers.fields.setCookies)
+            }
+            return HTTP.setCookies(from: fields.setCookies)
         }
     }
 }
@@ -199,9 +253,33 @@ extension HTTP {
         return Data(buffer.readableBytesView.prefix(remaining))
     }
 
-    /// Parses a `Cookie` or `Set-Cookie` value. The last value of a repeated name wins.
+    static func fields(from data: Data?) -> [HeaderField]? {
+        data.flatMap { try? JSONDecoder().decode([HeaderField].self, from: $0) }
+    }
+
+    /// Lowercase names of everything that may follow the cookie itself in a `Set-Cookie` value.
+    private static let cookieAttributes: Set<String> = [
+        "path", "domain", "expires", "max-age", "secure", "httponly", "samesite", "priority", "partitioned",
+    ]
+
+    /// One value per `Set-Cookie` line: only the first segment is the cookie, the rest are its attributes.
+    static func setCookies(from values: [String]) -> Parameters {
+        let pairs = values.compactMap { $0.split(separator: ";", omittingEmptySubsequences: false).first }
+        return cookies(from: pairs.filter { $0.contains("=") }.joined(separator: ";"))
+    }
+
+    /// Older records merged repeated `Set-Cookie` lines with `; `, so attributes can only be told apart by name.
+    static func mergedSetCookies(from values: [String]) -> Parameters {
+        let pairs = values.flatMap { $0.split(separator: ";") }.filter { segment in
+            guard let mark = segment.firstIndex(of: "=") else { return false }
+            return !cookieAttributes.contains(segment[..<mark].trimmingCharacters(in: .whitespaces).lowercased())
+        }
+        return cookies(from: pairs.joined(separator: ";"))
+    }
+
+    /// Parses a `Cookie` value. The last value of a repeated name wins.
     /// Segments without a name are ignored, `name=` keeps its empty value,
-    /// and attributes without `=` (`Secure`, `HttpOnly`) are reported as `true`.
+    /// and segments without `=` are reported as `true`.
     static func cookies(from header: String?) -> Parameters {
         var values: [String: Parameter] = [:]
         for segment in (header ?? "").split(separator: ";") {
@@ -237,7 +315,14 @@ public extension HTTP.Message {
         else {
             return nil
         }
-        return encoding == "gzip" ? try? data.gunzipped() : data
+        return encoding == "gzip" ? boundedBodyData() : data
+    }
+
+    /// The decoded body, never more than `maxBytes`. A gzip body that was only recorded in part yields the bytes that
+    /// can be decoded, and `nil` when it is corrupt. Other bodies yield their leading raw bytes.
+    func boundedBodyData(maxBytes: Int = 4 * 1_024 * 1_024) -> Data? {
+        guard let data else { return nil }
+        return encoding == "gzip" ? BoundedGzip.decode(data, maxBytes: maxBytes) : Data(data.prefix(max(0, maxBytes)))
     }
 
     var json: String? {
@@ -260,7 +345,23 @@ public struct HTTPHeader: Identifiable, Hashable {
     public let value: String
 }
 
+extension HTTP.Parameters {
+    var fields: [HeaderField] {
+        values.map { HeaderField(name: $0.key, value: $0.value) }.sorted { $0.name < $1.name }
+    }
+}
+
+extension [HeaderField] {
+    var setCookies: [String] {
+        filter { $0.name.lowercased() == "set-cookie" }.map(\.value)
+    }
+}
+
 extension HTTPHeaders {
+    var fieldsData: Data? {
+        try? JSONEncoder().encode(map { HeaderField(name: $0.name, value: $0.value) })
+    }
+
     var dictionary: [String: String] {
         Dictionary(map { ($0.name, $0.value) }, uniquingKeysWith: { "\($0); \($1)" })
     }

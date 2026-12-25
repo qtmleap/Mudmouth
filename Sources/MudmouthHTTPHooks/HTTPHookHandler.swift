@@ -24,18 +24,31 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
     /// - Parameters:
     ///   - authority: the authenticated CONNECT authority; never the Host header.
     ///   - processor: `nil` streams ordinary HTTP without hook processing.
-    public init(
+    public convenience init(
         authority: HTTPHookAuthority,
         processor: (any HTTPPluginProcessing)?,
         observer: (any HTTPExchangeObserving)? = nil,
         isConsentGranted: @escaping @Sendable () -> Bool = { true },
         limits: HTTPHookLimits = .init(),
     ) {
+        self.init(
+            authority: authority, processor: processor, observer: observer, isConsentGranted: isConsentGranted,
+            configuration: HTTPHookConfiguration(limits: limits),
+        )
+    }
+
+    public init(
+        authority: HTTPHookAuthority,
+        processor: (any HTTPPluginProcessing)?,
+        observer: (any HTTPExchangeObserving)? = nil,
+        isConsentGranted: @escaping @Sendable () -> Bool = { true },
+        configuration: HTTPHookConfiguration,
+    ) {
         self.authority = authority
         self.processor = processor
         self.observer = observer
         self.isConsentGranted = isConsentGranted
-        self.limits = limits
+        self.configuration = configuration
     }
 
     // MARK: Lifecycle
@@ -145,7 +158,8 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
     private let processor: (any HTTPPluginProcessing)?
     private let observer: (any HTTPExchangeObserving)?
     private let isConsentGranted: @Sendable () -> Bool
-    private let limits: HTTPHookLimits
+    let configuration: HTTPHookConfiguration
+    private var limits: HTTPHookLimits { configuration.limits }
 
     private var closed = false
     private var refusingRequest = false
@@ -302,7 +316,7 @@ private extension HTTPHookHandler {
 
     func cancelRequestPhaseAndForward(_ context: ChannelHandlerContext) {
         guard requestBusy, pendingRequest != nil, !requestAuthorizationRecheck else { return }
-        recheckAuthorization(request: true, token: requestPhase.token, context: context)
+        recheckAuthorization(request: true, token: requestPhase.token, reporting: .rejectedBusy, context: context)
     }
 
     func drainInbound(_ context: ChannelHandlerContext) {
@@ -384,24 +398,29 @@ private extension HTTPHookHandler {
         }
         let expectsContinue = head.headers[canonicalForm: "expect"].contains { $0.lowercased() == "100-continue" }
         var request: HTTPPluginRequest?
-        if let processor, !inboundBypass, !expectsContinue, exchanges.count < limits.pipelinedExchanges,
-           let host = authority.host
-        {
+        let isBusy = inboundBypass || exchanges.count >= limits.pipelinedExchanges
+        // A busy connection skips hooks. It is only matched to tell whether there was a hook to skip.
+        if let processor, !expectsContinue, !isBusy || configuration.onDiagnostic != nil, let host = authority.host {
             let target = HTTPHookMessage.splitTarget(head.uri)
             let candidate = HTTPPluginRequest(
                 id: UUID(), method: head.method.rawValue, host: host, path: target.path, query: target.query,
                 headers: HTTPHookMessage.lowercasedHeaders(head.headers), body: Data(),
             )
             if processor.matches(candidate) {
-                request = candidate
+                request = isBusy ? nil : candidate
+                report(isBusy ? .rejectedBusy : nil, for: candidate)
             }
         }
         let exchange = Exchange(request: request, isHead: head.method == .HEAD)
         exchanges.append(exchange)
-        if request != nil, HTTPHookMessage.hasEligibleBodyHeaders(head.headers, maxBody: limits.bodyBytes) {
+        let admission = HTTPHookMessage.bodyAdmission(head.headers, maxBody: limits.bodyBytes)
+        if request != nil, admission == .eligible {
             collectedRequest = CollectedRequest(head: head, exchange: exchange)
             requestStage = .collecting
         } else {
+            if case let .skipped(kind) = admission {
+                report(kind, for: request)
+            }
             forwardRequestPart(.head(head), context: context)
             requestStage = .streaming
         }
@@ -424,6 +443,7 @@ private extension HTTPHookHandler {
                 collected.bodies.append(buffer)
                 collectedRequest = collected
                 if collected.bytes > limits.bodyBytes || bufferedTotal > limits.bufferedBytes {
+                    report(collected.bytes > limits.bodyBytes ? .skippedBodyTooLarge : .rejectedBusy, for: collected.exchange.request)
                     abandonCollectedRequest(context: context)
                 }
             case let .end(trailers):
@@ -436,6 +456,7 @@ private extension HTTPHookHandler {
                     lengthMatches = length == original.count
                 }
                 guard trailers == nil, lengthMatches, HTTPHookJSON.isEligible(original) else {
+                    report(trailers != nil || !lengthMatches || original.isEmpty ? nil : .skippedNonJSON, for: collected.exchange.request)
                     replayRequest(collected, trailers: trailers, includeEnd: true, context: context)
                     return
                 }
@@ -474,38 +495,31 @@ private extension HTTPHookHandler {
         let boundContext = NIOLoopBound(context, eventLoop: loop)
         let phaseRequest = request
         requestPhase.task = Task {
-            var authorized = await processor.isAuthorized()
-            var replacement: Data?
-            if authorized {
-                replacement = try? await processor.process(.requestEnter, request: phaseRequest, response: nil)
-                // Immediately before applying or forwarding the buffered result.
-                authorized = await processor.isAuthorized()
-            }
-            let outcome = Outcome(authorized: authorized, replacement: replacement)
+            let outcome = await Self.runEnter(.requestEnter, on: processor, request: phaseRequest, response: nil)
             loop.execute { handler.value.requestEnterFinished(token: token, outcome: outcome, context: boundContext.value) }
         }
         requestPhase.deadline = loop.scheduleTask(in: limits.phaseDeadline) {
-            handler.value.requestDeadlineHit(token: token, context: boundContext.value)
+            // The callback is stalled: abandon it, then make a bounded, fresh activation check.
+            handler.value.recheckAuthorization(request: true, token: token, reporting: .timedOut, context: boundContext.value)
         }
-    }
-
-    /// The callback is stalled: abandon it, then make a bounded, fresh activation check.
-    func requestDeadlineHit(token: UInt64, context: ChannelHandlerContext) {
-        recheckAuthorization(request: true, token: token, context: context)
     }
 
     /// Both overflow and deadline fallback recheck the grant before forwarding original bytes.
     /// A hung authorization check closes at the same bounded deadline.
-    func recheckAuthorization(request: Bool, token: UInt64, context: ChannelHandlerContext) {
+    func recheckAuthorization(
+        request: Bool, token: UInt64, reporting kind: HTTPHookDiagnostic.Kind, context: ChannelHandlerContext,
+    ) {
         guard !closed, let processor else { return }
         let recheck: UInt64
         if request {
             guard token == requestPhase.token, pendingRequest != nil, !requestAuthorizationRecheck else { return }
             requestAuthorizationRecheck = true
+            report(kind, for: pendingRequest?.collected.exchange.request)
             recheck = requestPhase.begin()
         } else {
             guard token == responsePhase.token, pendingResponse != nil, !responseAuthorizationRecheck else { return }
             responseAuthorizationRecheck = true
+            report(kind, for: pendingResponse?.collected.exchange.request)
             recheck = responsePhase.begin()
         }
         let loop = context.eventLoop
@@ -542,17 +556,17 @@ private extension HTTPHookHandler {
             closeConnection(context)
             return
         }
-        forwardCollectedRequest(pending.collected, original: pending.original, replacement: outcome.replacement, context: context)
+        forwardCollectedRequest(pending.collected, original: pending.original, outcome: outcome, context: context)
         requestBusy = false
         releaseOwnRead(context)
         drainInbound(context)
     }
 
-    func forwardCollectedRequest(_ collected: CollectedRequest, original: Data, replacement: Data?, context: ChannelHandlerContext) {
+    func forwardCollectedRequest(_ collected: CollectedRequest, original: Data, outcome: Outcome, context: ChannelHandlerContext) {
         var head = collected.head
         var bodies = collected.bodies
         var forwarded = original
-        if let replacement, replacement != original, HTTPHookJSON.isEligible(replacement),
+        if let replacement = outcome.replacement, replacement != original, HTTPHookJSON.isEligible(replacement),
            original.count <= limits.bufferedBytes - bufferedTotal,
            replacement.count <= limits.bufferedBytes - bufferedTotal - original.count
         {
@@ -560,6 +574,7 @@ private extension HTTPHookHandler {
             bodies = [ByteBuffer(bytes: replacement)]
             forwarded = replacement
         }
+        report(outcome, original: original, forwarded: forwarded, for: collected.exchange.request)
         if collected.exchange.request != nil {
             collected.exchange.request?.body = forwarded
             retainedBytes += forwarded.count - collected.exchange.retained
@@ -610,7 +625,7 @@ private extension HTTPHookHandler {
 
     func cancelResponsePhaseAndForward(_ context: ChannelHandlerContext) {
         guard responseBusy, pendingResponse != nil, !responseAuthorizationRecheck else { return }
-        recheckAuthorization(request: false, token: responsePhase.token, context: context)
+        recheckAuthorization(request: false, token: responsePhase.token, reporting: .rejectedBusy, context: context)
     }
 
     func drainOutbound(_ context: ChannelHandlerContext) {
@@ -746,13 +761,20 @@ private extension HTTPHookHandler {
             return
         }
         let exchange = exchanges.first
-        if processor != nil, !outboundBypass, let exchange, exchange.request != nil, !exchange.isHead,
-           code != 204, code != 304,
-           HTTPHookMessage.hasEligibleBodyHeaders(head.headers, maxBody: limits.bodyBytes)
-        {
+        var admission = HTTPHookMessage.BodyAdmission.skipped(nil)
+        if processor != nil, let exchange, exchange.request != nil, !exchange.isHead, code != 204, code != 304 {
+            admission = HTTPHookMessage.bodyAdmission(head.headers, maxBody: limits.bodyBytes)
+            if admission == .eligible, outboundBypass {
+                admission = .skipped(.rejectedBusy)
+            }
+        }
+        if admission == .eligible, let exchange {
             collectedResponse = CollectedResponse(head: head, promises: [promise], exchange: exchange)
             responseStage = .collecting
         } else {
+            if case let .skipped(kind) = admission {
+                report(kind, for: exchange?.request)
+            }
             observeResponse(.head(head))
             forwardResponsePart(.head(head), promise: promise, context: context)
             responseStage = .streamingFinal
@@ -775,6 +797,7 @@ private extension HTTPHookHandler {
                 collected.bodies.append((buffer, promise))
                 collectedResponse = collected
                 if collected.bytes > limits.bodyBytes || bufferedTotal > limits.bufferedBytes {
+                    report(collected.bytes > limits.bodyBytes ? .skippedBodyTooLarge : .rejectedBusy, for: collected.exchange.request)
                     abandonCollectedResponse(context: context)
                 }
             case let .end(trailers):
@@ -786,6 +809,7 @@ private extension HTTPHookHandler {
                     lengthMatches = length == original.count
                 }
                 guard trailers == nil, lengthMatches, HTTPHookJSON.isEligible(original) else {
+                    report(trailers != nil || !lengthMatches || original.isEmpty ? nil : .skippedNonJSON, for: collected.exchange.request)
                     replayResponse(collected, end: (trailers, promise), context: context)
                     return
                 }
@@ -832,23 +856,12 @@ private extension HTTPHookHandler {
         let handler = NIOLoopBound(self, eventLoop: loop)
         let boundContext = NIOLoopBound(context, eventLoop: loop)
         responsePhase.task = Task {
-            var authorized = await processor.isAuthorized()
-            var replacement: Data?
-            if authorized {
-                replacement = try? await processor.process(.responseEnter, request: request, response: response)
-                authorized = await processor.isAuthorized()
-            }
-            let outcome = Outcome(authorized: authorized, replacement: replacement)
+            let outcome = await Self.runEnter(.responseEnter, on: processor, request: request, response: response)
             loop.execute { handler.value.responseEnterFinished(token: token, outcome: outcome, context: boundContext.value) }
         }
         responsePhase.deadline = loop.scheduleTask(in: limits.phaseDeadline) {
-            handler.value.responseDeadlineHit(token: token, context: boundContext.value)
+            handler.value.recheckAuthorization(request: false, token: token, reporting: .timedOut, context: boundContext.value)
         }
-    }
-
-    /// See `requestDeadlineHit`.
-    func responseDeadlineHit(token: UInt64, context: ChannelHandlerContext) {
-        recheckAuthorization(request: false, token: token, context: context)
     }
 
     func responseEnterFinished(token: UInt64, outcome: Outcome, context: ChannelHandlerContext) {
@@ -860,17 +873,17 @@ private extension HTTPHookHandler {
             closeConnection(context)
             return
         }
-        forwardCollectedResponse(pending.collected, original: pending.original, replacement: outcome.replacement, context: context)
+        forwardCollectedResponse(pending.collected, original: pending.original, outcome: outcome, context: context)
         responseBusy = false
         context.fireUserInboundEventTriggered(HTTPHookReadHold.release)
         drainOutbound(context)
     }
 
-    func forwardCollectedResponse(_ collected: CollectedResponse, original: Data, replacement: Data?, context: ChannelHandlerContext) {
+    func forwardCollectedResponse(_ collected: CollectedResponse, original: Data, outcome: Outcome, context: ChannelHandlerContext) {
         var head = collected.head
         var bodies = collected.bodies.map(\.buffer)
         var forwarded = original
-        if let replacement, replacement != original, HTTPHookJSON.isEligible(replacement),
+        if let replacement = outcome.replacement, replacement != original, HTTPHookJSON.isEligible(replacement),
            original.count <= limits.bufferedBytes - bufferedTotal,
            replacement.count <= limits.bufferedBytes - bufferedTotal - original.count
         {
@@ -878,6 +891,7 @@ private extension HTTPHookHandler {
             bodies = [ByteBuffer(bytes: replacement)]
             forwarded = replacement
         }
+        report(outcome, original: original, forwarded: forwarded, for: collected.exchange.request)
         let response = HTTPPluginResponse(
             status: Int(head.status.code), headers: HTTPHookMessage.lowercasedHeaders(head.headers), body: forwarded,
         )
@@ -932,6 +946,7 @@ private extension HTTPHookHandler {
             if bufferedTotal > limits.bufferedBytes || pendingWrites.count > limits.outstandingExchanges {
                 // Leave is observational. Skip it instead of retaining bodies beyond either bound.
                 pendingWrites[id] = nil
+                report(.rejectedBusy, for: request)
             }
         }
         return id
@@ -940,12 +955,17 @@ private extension HTTPHookHandler {
     /// Read-only: runs after local forwarding succeeded, never blocks traffic and its result is ignored.
     func startLeave(_ phase: HTTPPluginPhase, request: HTTPPluginRequest, response: HTTPPluginResponse?, context: ChannelHandlerContext) {
         // Bounded: a slow callback cannot accumulate tasks (and the bodies they retain); excess leaves are dropped.
-        guard let processor, !closed, leaveTasks.count < Self.maxLeaves else { return }
+        guard let processor, !closed else { return }
+        guard leaveTasks.count < Self.maxLeaves else {
+            report(.rejectedBusy, for: request)
+            return
+        }
         let id = nextLeaveID
         nextLeaveID &+= 1
         leaveBodies[id] = (request.id, request.body.count, response?.body.count ?? 0)
         guard bufferedTotal <= limits.bufferedBytes else {
             leaveBodies[id] = nil
+            report(.rejectedBusy, for: request)
             return
         }
         let loop = context.eventLoop
@@ -953,7 +973,15 @@ private extension HTTPHookHandler {
         let boundContext = NIOLoopBound(context, eventLoop: loop)
         leaveTasks[id] = Task {
             if await processor.isAuthorized() {
-                _ = try? await processor.process(phase, request: request, response: response)
+                do {
+                    _ = try await processor.process(phase, request: request, response: response)
+                } catch {
+                    loop.execute {
+                        if !handler.value.closed {
+                            handler.value.report(.failed, for: request)
+                        }
+                    }
+                }
             } else {
                 loop.execute {
                     if !handler.value.closed {

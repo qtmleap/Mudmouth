@@ -157,7 +157,7 @@ final class ConnectHandler: ChannelInboundHandler {
                 connected = bootstrap.connect(host: host, port: port)
             }
         } catch {
-            connectFailed(context: context, host: host, port: port, error: error)
+            connectFailed(context: context, error: error)
             return
         }
         connected.whenComplete { result in
@@ -165,21 +165,23 @@ final class ConnectHandler: ChannelInboundHandler {
                 case let .success(client):
                     self.upstreamConnected(context: context, client: client)
                 case let .failure(failure):
-                    self.connectFailed(context: context, host: host, port: port, error: failure)
+                    self.connectFailed(context: context, error: failure)
             }
         }
     }
 
-    private func connectFailed(context: ChannelHandlerContext, host: String, port: Int, error: Error) {
-        NSLog("Interceptor: Failed to connect to \(host):\(port): \(error)")
+    private func connectFailed(context: ChannelHandlerContext, error: Error) {
+        let status = Self.status(forUpstreamFailure: error)
+        // SwiftyLogger ends up in NSLog and a log file, and NIO's errors may name the host: log the outcome only.
+        SwiftyLogger.error("Interceptor: Upstream connection failed with status \(status.code)")
         upstream?.close(promise: nil)
         upstream = nil
         guard context.channel.isActive, isConsentGranted() else {
             abort(context: context)
             return
         }
-        // The response encoder is still installed; close once the 404 is flushed.
-        respondAndClose(context: context, status: .notFound)
+        // The response encoder is still installed; close once the error response is flushed.
+        respondAndClose(context: context, status: status)
     }
 
     private func upstreamConnected(context: ChannelHandlerContext, client: Channel) {
@@ -244,5 +246,25 @@ final class ConnectHandler: ChannelInboundHandler {
         // The validated CONNECT authority is the only host hooks may match on; the decrypted Host header is untrusted.
         authority.establish(host: String(components[0]))
         state = .awaitingEnd
+    }
+}
+
+extension ConnectHandler {
+    /// `504` when every attempt to reach the upstream timed out, `502` for any other failure.
+    static func status(forUpstreamFailure error: Error) -> HTTPResponseStatus {
+        isTimeout(error) ? .gatewayTimeout : .badGateway
+    }
+
+    private static func isTimeout(_ error: Error) -> Bool {
+        switch error {
+            case ChannelError.connectTimeout:
+                true
+            case let error as IOError:
+                error.errnoCode == ETIMEDOUT
+            case let error as NIOConnectionError:
+                !error.connectionErrors.isEmpty && error.connectionErrors.allSatisfy { isTimeout($0.error) }
+            default:
+                false
+        }
     }
 }

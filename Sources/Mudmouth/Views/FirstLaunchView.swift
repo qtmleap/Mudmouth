@@ -129,7 +129,9 @@ public struct FirstLaunchView: View {
     @State private var notificationTask: Task<Void, Never>?
     @State private var notificationError: String?
     @State private var isStartingCapture = false
+    @State private var isInstallingVPN = false
     private let flow: Flow
+    private let enabledHosts: [String]
     private let startCapture: (@MainActor () async throws -> Void)?
     private let proxy: X509Proxy = .default
 
@@ -173,10 +175,13 @@ public struct FirstLaunchView: View {
         flow.pages.count
     }
 
-    /// - Parameter startCapture: Starts the tunnel with the hosts the user configured.
-    ///   When `nil` (previews), the activate button is disabled: there is no built-in host list to fall back to.
-    public init(flow: Flow = .full, startCapture: (@MainActor () async throws -> Void)? = nil) {
+    /// - Parameters:
+    ///   - enabledHosts: The hosts `startCapture` is going to capture, shown before the user activates it.
+    ///   - startCapture: Starts the tunnel with the hosts the user configured.
+    ///     When `nil` (previews), the activate button is disabled: there is no built-in host list to fall back to.
+    public init(flow: Flow = .full, enabledHosts: [String] = [], startCapture: (@MainActor () async throws -> Void)? = nil) {
         self.flow = flow
+        self.enabledHosts = Array(Set(enabledHosts)).sorted()
         self.startCapture = startCapture
         _selection = State(initialValue: flow.pages.lowerBound)
     }
@@ -307,6 +312,21 @@ extension FirstLaunchView {
 
     // MARK: - Capture
 
+    private func installVPN() {
+        guard !isInstallingVPN else { return }
+        isInstallingVPN = true
+        Task { @MainActor in
+            defer { isInstallingVPN = false }
+            do {
+                try await mudmouth.installVPN()
+            } catch {
+                // The page may have been left while the system prompt was open.
+                guard isActive, selection == 6 else { return }
+                setupError = error.localizedDescription
+            }
+        }
+    }
+
     private func activateCapture() {
         guard let startCapture, !isStartingCapture else { return }
         isStartingCapture = true
@@ -346,6 +366,31 @@ extension FirstLaunchView {
         Text(page.description, bundle: .module)
             .frame(maxWidth: 400, alignment: .center)
             .padding(.horizontal)
+    }
+
+    /// Read-only: which hosts "Activate" is going to capture. A long list is summarized to keep the button in view.
+    @ViewBuilder
+    private var captureHosts: some View {
+        let visible = enabledHosts.prefix(5)
+        VStack(spacing: 4) {
+            Text("LABEL_CAPTURE_HOSTS", bundle: .module)
+                .fontWeight(.semibold)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(visible, id: \.self) { host in
+                Text(verbatim: host)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if enabledHosts.count > visible.count {
+                Text("LABEL_CAPTURE_HOSTS_MORE \(enabledHosts.count - visible.count)", bundle: .module)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.footnote)
+        .frame(maxWidth: 400)
+        .padding(.horizontal)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("setup.captureHosts")
     }
 
     private func skipDialog(_ message: LocalizedStringKey) -> some View {
@@ -424,14 +469,11 @@ extension FirstLaunchView {
                 .buttonStyle(.borderedProminent)
                 nextButton(prominent: false)
             case 6:
-                Button(action: {
-                    Task(priority: .background, operation: {
-                        try await mudmouth.installVPN()
-                    })
-                }, label: {
+                Button(action: installVPN, label: {
                     actionLabel("BUTTON_INSTALL_VPN")
                 })
                 .buttonStyle(.borderedProminent)
+                .disabled(isInstallingVPN)
                 nextButton(prominent: false)
             case 7:
                 Button(action: activateCapture, label: {
@@ -530,6 +572,9 @@ extension FirstLaunchView {
                 ScrollView(content: {
                     VStack(spacing: 12, content: {
                         pageHeader
+                        if selection == 7, !enabledHosts.isEmpty {
+                            captureHosts
+                        }
                         // Pushes the actions to the bottom when the content fits the viewport.
                         Spacer(minLength: 24)
                         VStack(spacing: 12) {
@@ -610,7 +655,7 @@ private extension View {
 }
 
 #Preview {
-    FirstLaunchView()
+    FirstLaunchView(enabledHosts: ["api.example.com", "www.example.com"])
         .environment(\.locale, .init(identifier: "ja"))
         .environment(Mudmouth.default)
 }

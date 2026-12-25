@@ -17,58 +17,140 @@ import UserNotifications
 
 /// Persists and notifies for the messages the lifecycle handler actually forwarded.
 /// Lifecycle handling (`HTTPHookHandler`) and record persistence are deliberately separate.
-final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
+public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
+    /// App Group defaults key of the last reason an exchange could not be recorded.
+    public static let recordingErrorKey = "mudmouth.recording.lastError"
+
     private let options: [ProxyOption]
+    /// `nil` when the history is unavailable: traffic is still forwarded, just not recorded.
+    private let store: RecordStore?
+    private let isConsentGranted: @Sendable () -> Bool
     /// One slot per outstanding exchange, in FIFO order. `nil` keeps the association for a hostless request
-    /// or one seen without capture authorization, so later responses never pair with the wrong request.
+    /// or one that must not be recorded, so later responses never pair with the wrong request.
     private var queues: Deque<HTTP.MessageContainer?> = []
 
     /// Records kept for each host. Older ones are deleted when a new exchange is saved.
     static let maxRecordsPerHost = 500
     /// Bounds the work done for one exchange when an existing history is far over the limit.
     static let maxPrunedPerSave = 32
+    /// Header and body bytes kept across all hosts. The oldest records are deleted beyond it.
+    static let maxTotalRecordedBytes = 256 * 1_024 * 1_024
 
-    init(options: [ProxyOption] = []) {
+    init(
+        options: [ProxyOption] = [], store: RecordStore?,
+        isConsentGranted: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
+    ) {
         self.options = options
+        self.store = store
+        self.isConsentGranted = isConsentGranted
     }
 
-    func requestHead(_ head: HTTPRequestHead) {
-        guard CaptureAuthorization.isGranted, head.host != nil else {
+    convenience init(options: [ProxyOption] = [], container: ModelContainer?) {
+        self.init(options: options, store: container.map { RecordStore(container: $0) })
+    }
+
+    public func requestHead(_ head: HTTPRequestHead) {
+        guard store != nil, isConsentGranted(), head.host != nil else {
             queues.append(nil)
             return
         }
         queues.append(.init(request: .init(head: head)))
     }
 
-    func requestBody(_ buffer: ByteBuffer) {
+    public func requestBody(_ buffer: ByteBuffer) {
         queues.last??.request.add(buffer)
     }
 
-    func responseHead(_ head: HTTPResponseHead) {
+    public func responseHead(_ head: HTTPResponseHead) {
         if let first = queues.first, var queue = first {
             queue.response = .init(head: head)
             queues[0] = queue
         }
     }
 
-    func responseBody(_ buffer: ByteBuffer) {
+    public func responseBody(_ buffer: ByteBuffer) {
         if let first = queues.first, var message = first {
             message.response?.add(buffer)
             queues[0] = message
         }
     }
 
-    func responseEnd() {
+    public func responseEnd() {
         guard let slot = queues.popFirst(), let queue = slot else { return }
         persist(queue)
     }
 
     /// Pops synchronously (FIFO), but persists only once the forwarded end was actually written.
-    func responseEnd(written: EventLoopFuture<Void>) {
+    public func responseEnd(written: EventLoopFuture<Void>) {
         guard let slot = queues.popFirst(), let queue = slot else { return }
         written.whenSuccess { [self] in persist(queue) }
     }
 
+    private func persist(_ queue: HTTP.MessageContainer) {
+        guard let store, queue.response != nil, isConsentGranted(),
+              let option = options.first(where: { $0.capture && $0.host == queue.request.host }) else { return }
+        Task { @MainActor [isConsentGranted] in
+            guard isConsentGranted(), let recordID = store.save(queue)?.uuidString,
+                  isConsentGranted(), option.notify,
+                  let path = URL(string: queue.request.path)?.path,
+                  option.targets(keyPath: \.notify).contains(path) else { return }
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            guard isConsentGranted(), settings.authorizationStatus == .authorized else { return }
+            let content = UNMutableNotificationContent()
+            content.title = NSLocalizedString("UNNOTIFICATION_REQUEST_TITLE", bundle: .module, comment: "")
+            content.body = NSLocalizedString("UNNOTIFICATION_REQUEST_BODY", bundle: .module, comment: "")
+            content.userInfo = ["recordID": recordID]
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+            try? await center.add(UNNotificationRequest(identifier: recordID, content: content, trigger: trigger))
+            if !isConsentGranted() {
+                center.removePendingNotificationRequests(withIdentifiers: [recordID])
+                center.removeDeliveredNotifications(withIdentifiers: [recordID])
+            }
+        }
+    }
+}
+
+// MARK: - Recording status
+
+public extension ProxyRecorder {
+    /// Why the latest exchange was not recorded: a fixed category that never contains captured data.
+    /// `nil` once an exchange was recorded again.
+    static func lastRecordingError() -> String? {
+        lastRecordingError(in: CaptureAuthorization.defaults)
+    }
+
+    static func clearRecordingError() {
+        clearRecordingError(in: CaptureAuthorization.defaults)
+    }
+}
+
+extension ProxyRecorder {
+    enum RecordingError: String {
+        case storeUnavailable = "store_unavailable"
+        case fetchFailed = "fetch_failed"
+        case saveFailed = "save_failed"
+    }
+
+    static func lastRecordingError(in defaults: UserDefaults) -> String? {
+        defaults.string(forKey: recordingErrorKey)
+    }
+
+    static func setRecordingError(_ error: RecordingError, in defaults: UserDefaults) {
+        defaults.set(error.rawValue, forKey: recordingErrorKey)
+    }
+
+    static func clearRecordingError(in defaults: UserDefaults) {
+        // Called for every recorded exchange, so avoid writing when there is nothing to clear.
+        if defaults.object(forKey: recordingErrorKey) != nil {
+            defaults.removeObject(forKey: recordingErrorKey)
+        }
+    }
+}
+
+// MARK: - History limits
+
+extension ProxyRecorder {
     /// Deletes the oldest records of a host beyond `limit`, at most `batch` of them.
     static func pruneHistory(
         forHost host: String,
@@ -82,50 +164,60 @@ final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
         var descriptor = FetchDescriptor<Record>(predicate: predicate, sortBy: [SortDescriptor(\Record.capturedAt)])
         descriptor.fetchLimit = min(excess, batch)
         for record in try context.fetch(descriptor) {
-            // Delete the messages explicitly too: they hold the captured secrets and must not be orphaned.
-            let (request, response) = (record.request, record.response)
-            context.delete(record)
-            context.delete(request)
-            context.delete(response)
-            // Deleting loads both bodies, so save each one to avoid holding several in memory.
-            try context.save()
+            try delete(record, in: context)
         }
     }
 
-    private func persist(_ queue: HTTP.MessageContainer) {
-        guard CaptureAuthorization.isGranted,
-              let option = options.first(where: { $0.capture && $0.host == queue.request.host }) else { return }
-        Task { @MainActor in
-            guard CaptureAuthorization.isGranted else { return }
-            let context = ModelContainer.default.mainContext
-            let record = Record(container: queue)
-            context.insert(record)
-            let host = queue.request.host
-            let existing = try? context.fetch(FetchDescriptor<RecordGroup>(predicate: #Predicate { $0.host == host })).first
-            if let existing {
-                existing.records.append(record)
-            } else {
-                context.insert(RecordGroup(host: host, records: [record]))
-            }
-            do { try context.save() } catch { return }
-            // The new record is already saved, so a failed prune is simply retried with the next exchange.
-            do { try Self.pruneHistory(forHost: host, in: context) } catch { context.rollback() }
-            guard CaptureAuthorization.isGranted, option.notify,
-                  let path = URL(string: queue.request.path)?.path,
-                  option.targets(keyPath: \.notify).contains(path) else { return }
-            let center = UNUserNotificationCenter.current()
-            let settings = await center.notificationSettings()
-            guard CaptureAuthorization.isGranted, settings.authorizationStatus == .authorized else { return }
-            let content = UNMutableNotificationContent()
-            content.title = NSLocalizedString("UNNOTIFICATION_REQUEST_TITLE", bundle: .module, comment: "")
-            content.body = NSLocalizedString("UNNOTIFICATION_REQUEST_BODY", bundle: .module, comment: "")
-            content.userInfo = ["recordID": record.id.uuidString]
-            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
-            try? await center.add(UNNotificationRequest(identifier: record.id.uuidString, content: content, trigger: trigger))
-            if !CaptureAuthorization.isGranted {
-                center.removePendingNotificationRequests(withIdentifiers: [record.id.uuidString])
-                center.removeDeliveredNotifications(withIdentifiers: [record.id.uuidString])
+    /// Deletes the oldest records of any host until `bytes` are freed, at most `batch` of them. Returns the freed bytes.
+    static func pruneOldest(freeing bytes: Int, batch: Int = maxPrunedPerSave, in context: ModelContext) throws -> Int {
+        var descriptor = FetchDescriptor<Record>(sortBy: [SortDescriptor(\Record.capturedAt)])
+        descriptor.fetchLimit = batch
+        var freed = 0
+        var hosts: Set<String> = []
+        for record in try context.fetch(descriptor) {
+            guard freed < bytes else { break }
+            freed += record.storedByteCount
+            hosts.insert(record.request.host)
+            try delete(record, in: context)
+        }
+        // Unlike the limit of one host, this one can remove everything a host had.
+        for host in hosts where try context.fetchCount(FetchDescriptor<Record>(predicate: #Predicate { $0.request.host == host })) == 0 {
+            for group in try context.fetch(FetchDescriptor<RecordGroup>(predicate: #Predicate { $0.host == host })) {
+                context.delete(group)
             }
         }
+        try context.save()
+        return freed
+    }
+
+    /// Sums the stored sizes only; no message is loaded.
+    static func totalRecordedBytes(in context: ModelContext) throws -> Int {
+        var descriptor = FetchDescriptor<Record>()
+        descriptor.propertiesToFetch = [\.storedByteCount]
+        return try context.fetch(descriptor).reduce(0) { $0 + $1.storedByteCount }
+    }
+
+    /// Records saved by older versions have no size yet. Measuring loads their bodies, so only a few are done at a time.
+    /// Returns the bytes that were found, or `nil` when no such record is left.
+    static func measureLegacyRecords(batch: Int = 4, in context: ModelContext) throws -> Int? {
+        var descriptor = FetchDescriptor<Record>(predicate: #Predicate { $0.storedByteCount == 0 })
+        descriptor.fetchLimit = batch
+        let records = try context.fetch(descriptor)
+        guard !records.isEmpty else { return nil }
+        for record in records {
+            record.storedByteCount = max(1, record.request.storedByteCount + record.response.storedByteCount)
+        }
+        try context.save()
+        return records.reduce(0) { $0 + $1.storedByteCount }
+    }
+
+    private static func delete(_ record: Record, in context: ModelContext) throws {
+        // Delete the messages explicitly too: they hold the captured secrets and must not be orphaned.
+        let (request, response) = (record.request, record.response)
+        context.delete(record)
+        context.delete(request)
+        context.delete(response)
+        // Deleting loads both bodies, so save each one to avoid holding several in memory.
+        try context.save()
     }
 }

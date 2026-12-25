@@ -1306,6 +1306,54 @@
         }
       }
     },
+    "ERROR_APP_GROUP_UNAVAILABLE" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The shared storage is unavailable."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "共有ストレージを利用できません。"
+          }
+        }
+      }
+    },
+    "LABEL_CAPTURE_HOSTS" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hosts to Capture"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キャプチャ対象のホスト"
+          }
+        }
+      }
+    },
+    "LABEL_CAPTURE_HOSTS_MORE %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld more"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ほか%lld件"
+          }
+        }
+      }
+    },
     "LABEL_STEP_OF %lld %lld" : {
       "localizations" : {
         "en" : {

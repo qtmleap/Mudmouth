@@ -61,6 +61,38 @@ extension HTTPHookHandler {
     struct Outcome: Sendable {
         var authorized: Bool
         var replacement: Data?
+        /// `nil` when no callback finished: revoked before it ran, or already reported as timed out or busy.
+        var kind: HTTPHookDiagnostic.Kind?
+    }
+
+    /// Runs one enter callback between two authorization checks. Its error text is dropped on purpose.
+    static func runEnter(
+        _ phase: HTTPPluginPhase, on processor: any HTTPPluginProcessing,
+        request: HTTPPluginRequest, response: HTTPPluginResponse?,
+    ) async -> Outcome {
+        guard await processor.isAuthorized() else { return Outcome(authorized: false) }
+        var outcome = Outcome(authorized: true)
+        do {
+            outcome.replacement = try await processor.process(phase, request: request, response: response)
+            outcome.kind = .executed
+        } catch {
+            outcome.kind = .failed
+        }
+        // Immediately before applying or forwarding the buffered result.
+        outcome.authorized = await processor.isAuthorized()
+        return outcome
+    }
+
+    /// Reports a hook of a matched request; `nil` (unmatched, or nothing to say) reports nothing.
+    func report(_ kind: HTTPHookDiagnostic.Kind?, for request: HTTPPluginRequest?) {
+        guard let kind, let request else { return }
+        configuration.onDiagnostic?(HTTPHookDiagnostic(host: request.host, kind: kind))
+    }
+
+    /// Reports a finished enter hook. A result that could not replace the body counts as failed.
+    func report(_ outcome: Outcome, original: Data, forwarded: Data, for request: HTTPPluginRequest?) {
+        let isRejected = outcome.replacement.map { $0 != original && $0 != forwarded } ?? false
+        report(outcome.kind == .executed && isRejected ? .failed : outcome.kind, for: request)
     }
 
     /// Owns the callback bodies until the local end-write completes or the handler aborts.

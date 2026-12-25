@@ -12,7 +12,7 @@ import Foundation
 import NIOHTTP1
 import UserNotifications
 
-class NotificationHandler {
+public class NotificationHandler {
     ///    @MainActor
     func requestNotification(request: HTTP.Request) async throws {
         let content: UNMutableNotificationContent = .init()

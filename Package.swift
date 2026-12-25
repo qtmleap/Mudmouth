@@ -56,7 +56,6 @@ let package = Package(
                 .product(name: "NIOSSL", package: "swift-nio-ssl"),
                 .product(name: "KeychainAccess", package: "KeychainAccess"),
                 .product(name: "BetterSafariView", package: "BetterSafariView"),
-                .product(name: "Gzip", package: "GzipSwift"),
             ],
         ),
         .testTarget(
@@ -65,7 +64,9 @@ let package = Package(
                 "Mudmouth",
                 .product(name: "X509", package: "swift-certificates"),
                 .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
                 .product(name: "NIOHTTP1", package: "swift-nio"),
+                .product(name: "Gzip", package: "GzipSwift"),
             ],
         ),
     ],

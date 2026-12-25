@@ -410,6 +410,7 @@ final class Rig {
         installProcessor: Bool = true,
         authority: String? = "api.example.com",
         limits: HTTPHookLimits = .init(),
+        onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)? = nil,
         configure: (FakeProcessor) -> Void = { _ in },
     ) async throws -> Rig {
         let loop = NIOAsyncTestingEventLoop()
@@ -440,7 +441,7 @@ final class Rig {
             processor: installProcessor ? processor : nil,
             observer: RecordingObserver(recorder: recorder),
             isConsentGranted: { consent.get },
-            limits: limits,
+            configuration: HTTPHookConfiguration(limits: limits, onDiagnostic: onDiagnostic),
         )
         let (localGlue, remoteGlue) = GlueHandler.matchedPair()
         try await downstream.pipeline.addHandlers([
@@ -611,10 +612,13 @@ extension Rig {
         installProcessor: Bool = true,
         authority: String? = "api.example.com",
         limits: HTTPHookLimits = .init(),
+        onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)? = nil,
         configure: (FakeProcessor) -> Void = { _ in },
         _ body: (Rig) async throws -> Void,
     ) async throws {
-        let rig = try await make(installProcessor: installProcessor, authority: authority, limits: limits, configure: configure)
+        let rig = try await make(
+            installProcessor: installProcessor, authority: authority, limits: limits, onDiagnostic: onDiagnostic, configure: configure,
+        )
         do {
             try await body(rig)
         } catch {

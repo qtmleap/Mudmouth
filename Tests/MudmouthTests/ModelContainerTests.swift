@@ -1,0 +1,157 @@
+//
+//  ModelContainerTests.swift
+//  MudmouthTests
+//
+//  Copyright © 2025 QuantumLeap, Corporation. All rights reserved.
+//
+
+import Foundation
+@testable import Mudmouth
+import SwiftData
+import XCTest
+
+/// Works on temporary files only; the shared App Group store is never opened or removed here.
+@MainActor
+public final class ModelContainerTests: XCTestCase {
+    func testUnreadableStoreThrowsAndIsUsableAfterRemoval() throws {
+        let url = try makeStoreURL()
+        try Data(repeating: 0x5A, count: 8_192).write(to: url)
+        XCTAssertThrowsError(try ModelContainer.open(at: url))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "Opening must never delete the store")
+
+        try ModelContainer.removeStore(at: url)
+        let container = try ModelContainer.open(at: url)
+        XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<Record>()), 0)
+    }
+
+    func testRemoveStoreDeletesOnlyTheStoreAndItsSiblings() throws {
+        let url = try makeStoreURL()
+        let other = url.deletingLastPathComponent().appendingPathComponent("Other.sqlite")
+        for path in [url.path, url.path + "-wal", url.path + "-shm", other.path] {
+            try Data("x".utf8).write(to: URL(fileURLWithPath: path))
+        }
+        try ModelContainer.removeStore(at: url)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path), ["Other.sqlite"])
+        // Nothing left to remove is not an error.
+        XCTAssertNoThrow(try ModelContainer.removeStore(at: url))
+    }
+
+    func testStoreOfThePreviousVersionIsMigrated() throws {
+        let url = try makeStoreURL()
+        try PreviousSchema.write(to: url)
+
+        // The context does not keep its container alive.
+        let container = try ModelContainer.open(at: url)
+        let context = container.mainContext
+        let record = try XCTUnwrap(context.fetch(FetchDescriptor<Record>()).first)
+        XCTAssertEqual(record.path, "/old")
+        XCTAssertEqual(record.host?.host, "example.com")
+        XCTAssertEqual(record.storedByteCount, 0)
+        XCTAssertNil(record.request.rawHeadersData)
+        XCTAssertFalse(record.request.isBodyTruncated)
+        XCTAssertFalse(record.response.isBodyTruncated)
+        XCTAssertEqual(record.request.orderedHeaders, [HeaderField(name: "Host", value: "example.com")])
+        XCTAssertEqual(record.response.cookies.values.map(\.key), ["a", "b"])
+
+        let expected = record.request.header.count + 4 + record.response.header.count + 2
+        XCTAssertEqual(try ProxyRecorder.measureLegacyRecords(in: context), expected)
+        XCTAssertNil(try ProxyRecorder.measureLegacyRecords(in: context))
+        XCTAssertEqual(try ProxyRecorder.totalRecordedBytes(in: context), expected)
+        // New captures join the migrated history.
+        XCTAssertNotNil(RecordStore(container: container, defaults: .init()).save(.init(
+            request: .init(head: .init(version: .http1_1, method: .GET, uri: "/new", headers: ["Host": "example.com"])),
+            response: .init(head: .init(version: .http1_1, status: .ok)),
+        )))
+        XCTAssertEqual(try context.fetch(FetchDescriptor<RecordGroup>()).map(\.records.count), [2])
+    }
+
+    private func makeStoreURL() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MudmouthTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory.appendingPathComponent("Mudmouth.sqlite")
+    }
+}
+
+/// The models as they were before ordered headers, the truncation flag and the stored size.
+private enum PreviousSchema {
+    @Model
+    final class RecordGroup {
+        @Attribute(.unique) var host: String
+        @Relationship(deleteRule: .cascade, inverse: \PreviousSchema.Record.host) var records: [PreviousSchema.Record]
+
+        init(host: String, records: [PreviousSchema.Record]) {
+            self.host = host
+            self.records = records
+        }
+    }
+
+    @Model
+    final class Record {
+        @Attribute(.unique) var id = UUID()
+        var capturedAt: Date = Date()
+        var method: String
+        var path: String
+        var host: PreviousSchema.RecordGroup?
+        @Relationship(deleteRule: .cascade) var request: PreviousSchema.Request
+        @Relationship(deleteRule: .cascade) var response: PreviousSchema.Response
+
+        init(method: String, path: String, request: PreviousSchema.Request, response: PreviousSchema.Response) {
+            self.method = method
+            self.path = path
+            self.request = request
+            self.response = response
+        }
+    }
+
+    @Model
+    final class Request {
+        @Attribute(.unique) var id = UUID()
+        var version = "HTTP/1.1"
+        var host: String
+        var path: String
+        var header: Data
+        var method = "GET"
+        var data: Data?
+
+        init(host: String, path: String, header: Data, data: Data?) {
+            self.host = host
+            self.path = path
+            self.header = header
+            self.data = data
+        }
+    }
+
+    @Model
+    final class Response {
+        @Attribute(.unique) var id = UUID()
+        var header: Data
+        var data: Data?
+        var code: UInt = 200
+        var phrase = "OK"
+
+        init(header: Data, data: Data?) {
+            self.header = header
+            self.data = data
+        }
+    }
+
+    @MainActor
+    static func write(to url: URL) throws {
+        let container = try ModelContainer(
+            for: PreviousSchema.RecordGroup.self, PreviousSchema.Record.self,
+            configurations: ModelConfiguration(url: url, cloudKitDatabase: .none),
+        )
+        let record = try PreviousSchema.Record(
+            method: "GET", path: "/old",
+            request: .init(
+                host: "example.com", path: "/old", header: JSONSerialization.data(withJSONObject: ["Host": "example.com"]), data: Data("body".utf8),
+            ),
+            response: .init(
+                header: JSONSerialization.data(withJSONObject: ["Set-Cookie": "a=1; Path=/; b=2; Secure"]), data: Data("ok".utf8),
+            ),
+        )
+        container.mainContext.insert(PreviousSchema.RecordGroup(host: "example.com", records: [record]))
+        try container.mainContext.save()
+    }
+}

@@ -115,6 +115,7 @@ final class LocalHTTPProxy: @unchecked Sendable {
         processor: (any HTTPPluginProcessing)? = nil,
         observerFactory: @escaping () -> (any HTTPExchangeObserving)? = { nil },
         upstream: HTTPProxyUpstream = .init(),
+        hooks: HTTPHookConfiguration = .init(),
     ) async throws -> Channel {
         guard isConsentGranted() else { throw CaptureAuthorization.Failure.consentRequired }
         guard let generation = channels.begin() else { throw LocalProxyChannels.Failure.alreadyRunning }
@@ -146,6 +147,7 @@ final class LocalHTTPProxy: @unchecked Sendable {
                                 processor: processor,
                                 observer: observerFactory(),
                                 isConsentGranted: isConsentGranted,
+                                configuration: hooks,
                             ),
                         ], position: .last,
                     )

@@ -91,14 +91,23 @@ enum HTTPHookMessage {
         headers[canonicalForm: "content-encoding"].allSatisfy { $0.lowercased() == "identity" }
     }
 
+    enum BodyAdmission: Equatable {
+        case eligible
+        /// `nil` when there is no body, or its framing is not supported, so nothing worth reporting was skipped.
+        case skipped(HTTPHookDiagnostic.Kind?)
+    }
+
     /// Headers alone decide whether a body may be handed to a plugin. The body itself is validated once complete.
-    static func hasEligibleBodyHeaders(_ headers: HTTPHeaders, maxBody: Int) -> Bool {
+    static func bodyAdmission(_ headers: HTTPHeaders, maxBody: Int) -> BodyAdmission {
+        let isTooLarge: Bool
         switch framing(headers) {
-            case let .contentLength(length) where length >= 1 && length <= maxBody: break
-            case .chunked: break
-            default: return false
+            case let .contentLength(length) where length >= 1: isTooLarge = length > maxBody
+            case .chunked: isTooLarge = false
+            default: return .skipped(nil)
         }
-        return isJSONContentType(headers) && isIdentityEncoding(headers)
+        guard isJSONContentType(headers) else { return .skipped(.skippedNonJSON) }
+        guard isIdentityEncoding(headers) else { return .skipped(.skippedCompressed) }
+        return isTooLarge ? .skipped(.skippedBodyTooLarge) : .eligible
     }
 
     static func isUpgrade(_ headers: HTTPHeaders) -> Bool {

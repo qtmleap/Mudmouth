@@ -60,3 +60,43 @@ public struct HTTPHookLimits: Sendable, Equatable {
         self.phaseDeadline = phaseDeadline
     }
 }
+
+/// What happened to one hook of a matched exchange. Carries only the authenticated host and a fixed category:
+/// never a path, header, body, plugin output or error text.
+public struct HTTPHookDiagnostic: Sendable, Codable, Equatable {
+    public enum Kind: String, Sendable, Codable {
+        /// The hook ran and its result (if any) was accepted.
+        case executed
+        /// The hook threw, or returned something that cannot replace the body.
+        case failed
+        /// The hook did not finish before the phase deadline; the original message was forwarded.
+        case timedOut
+        case skippedCompressed
+        case skippedBodyTooLarge
+        case skippedNonJSON
+        /// The connection had no capacity left (pipelining, queue, buffer or concurrent callback limit).
+        case rejectedBusy
+    }
+
+    public let host: String
+    public let kind: Kind
+
+    public init(host: String, kind: Kind) {
+        self.host = host
+        self.kind = kind
+    }
+}
+
+/// How hooks run on every connection.
+public struct HTTPHookConfiguration: Sendable {
+    public var limits: HTTPHookLimits
+    /// Called on the connection's event loop, so it must return quickly. Enter hooks report every outcome.
+    /// The read-only leave hooks report only `failed` and `rejectedBusy`, so one message is not counted twice.
+    /// Messages without a body, and work dropped because the consent or activation was revoked, report nothing.
+    public var onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)?
+
+    public init(limits: HTTPHookLimits = .init(), onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)? = nil) {
+        self.limits = limits
+        self.onDiagnostic = onDiagnostic
+    }
+}

@@ -15,9 +15,11 @@ import NIOSSL
 import X509
 
 public enum MITM {
+    /// - Parameter onDiagnostic: Privacy-safe outcomes of `pluginProcessor`. See `HTTPHookConfiguration.onDiagnostic`.
     public static func startTunnel(
         options: [String: NSObject]? = nil,
         pluginProcessor: (any HTTPPluginProcessing)? = nil,
+        onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)? = nil,
     ) async throws {
         try CaptureAuthorization.requireConsent()
         let decoder = JSONDecoder()
@@ -31,11 +33,14 @@ public enum MITM {
             certificateChain: [.certificate(NIOSSLCertificate(bytes: keyPair.certificate.derBytes, format: .der))],
             privateKey: .privateKey(NIOSSLPrivateKey(bytes: keyPair.privateKey.derBytes, format: .der)),
         ))
+        // Opened once per tunnel run. Without it, traffic is still forwarded.
+        let store = RecordStore.shared()
         _ = try await proxy.start(
             allowedHosts: Set(targets.filter(\.capture).map { $0.host.lowercased() }),
             serverContext: serverContext,
             processor: pluginProcessor,
-            observerFactory: { ProxyRecorder(options: targets) },
+            observerFactory: { ProxyRecorder(options: targets, store: store) },
+            hooks: HTTPHookConfiguration(onDiagnostic: onDiagnostic),
         )
     }
 

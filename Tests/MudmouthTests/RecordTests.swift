@@ -28,7 +28,7 @@ public final class RecordTests: XCTestCase {
         XCTAssertEqual(pairs(makeRequest(cookie: "iksm_session=").cookies), ["iksm_session": ""])
         XCTAssertEqual(
             pairs(makeResponse(setCookie: "iksm_session=; Path=/; HttpOnly").cookies),
-            ["iksm_session": "", "Path": "/", "HttpOnly": "true"],
+            ["iksm_session": ""],
         )
     }
 
@@ -38,7 +38,7 @@ public final class RecordTests: XCTestCase {
         XCTAssertEqual(pairs(cookies), ["a": "1", "b": "3", "signed": "x=y=="])
         XCTAssertEqual(
             pairs(makeResponse(setCookie: "iksm_session=abc; Path=/; Secure").cookies),
-            ["iksm_session": "abc", "Path": "/", "Secure": "true"],
+            ["iksm_session": "abc"],
         )
     }
 
