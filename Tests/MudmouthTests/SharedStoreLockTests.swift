@@ -214,29 +214,22 @@ public final class SharedStoreLockTests: XCTestCase {
         }
     }
 
-    func testTwoContainersSaveAndDeleteConcurrently() async throws {
+    func testTwoContainersSaveAndDeleteConcurrently() throws {
         // Every save prunes the oldest records, which are the ones being deleted by the other container.
         let stores = try makeStores(maxTotalBytes: 20_000)
-        let (url, lockURL) = (stores.url, stores.lockURL)
         let isSaving = OSAllocatedUnfairLock(initialState: true)
-        let deleter = Task.detached {
-            let app = try ModelContainer.open(at: url)
-            var deleted = 0
-            while isSaving.withLock({ $0 }) {
-                deleted += try Self.deleteOldest(2, in: app, lockURL: lockURL)
-                try await Task.sleep(for: .milliseconds(1))
-            }
-            return deleted
-        }
+        let result = OSAllocatedUnfairLock<Result<Int, any Error>?>(initialState: nil)
+        let deleter = DispatchGroup()
+        Self.startDeleting(at: stores.url, lockURL: stores.lockURL, while: isSaving, result: result, group: deleter)
         var failures = 0
         for index in 0 ..< 150 {
             if stores.tunnel.saveAndWait(message("/\(index)", host: "\(index % 3).example.com", size: 4_000)) == nil {
                 failures += 1
             }
-            await Task.yield()
         }
         isSaving.withLock { $0 = false }
-        let deleted = try await deleter.value
+        XCTAssertEqual(deleter.wait(timeout: .now() + 30), .success)
+        let deleted = try XCTUnwrap(result.withLock { $0 }).get()
         XCTAssertEqual(failures, 0)
         XCTAssertGreaterThan(deleted, 0)
         XCTAssertNotNil(stores.tunnel.saveAndWait(message("/last")))
@@ -281,6 +274,33 @@ public final class SharedStoreLockTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(descriptor, 0)
         XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
         return descriptor
+    }
+
+    /// Deletes from a thread and a container of its own until `isSaving` is `false`, then stores how many records that were.
+    /// Not a `Task`: the region-based isolation checker of Xcode 26.6 does not understand one that does this.
+    private nonisolated static func startDeleting(
+        at url: URL,
+        lockURL: URL,
+        while isSaving: OSAllocatedUnfairLock<Bool>,
+        result: OSAllocatedUnfairLock<Result<Int, any Error>?>,
+        group: DispatchGroup,
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async(group: group) {
+            let outcome = Result { try deleteRepeatedly(at: url, lockURL: lockURL, while: isSaving) }
+            result.withLock { $0 = outcome }
+        }
+    }
+
+    private nonisolated static func deleteRepeatedly(
+        at url: URL, lockURL: URL, while isSaving: OSAllocatedUnfairLock<Bool>,
+    ) throws -> Int {
+        let app = try ModelContainer.open(at: url)
+        var deleted = 0
+        while isSaving.withLock({ $0 }) {
+            deleted += try deleteOldest(2, in: app, lockURL: lockURL)
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        return deleted
     }
 
     /// One batch of what the app does when the history is cleared.

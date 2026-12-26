@@ -33,7 +33,7 @@ public extension ProxyRecorder {
 extension ProxyRecorder {
     /// App Group defaults key where earlier versions kept the failures. It is only erased.
     static let legacyFailuresKey = "mudmouth.recording.recentFailures"
-    /// Failures are reported on the event loop forwarding traffic, which must not wait for the lock or a write.
+    /// Failures are reported on the event loop forwarding traffic, which must not wait for the lock or write the log each time.
     static let failuresQueue = DispatchQueue(label: "jp.qleap.mudmouth.failures", qos: .utility)
 
     static func loadRecentFailures(in log: CaptureFailureLog) throws -> [CaptureFailure] {
@@ -45,7 +45,8 @@ extension ProxyRecorder {
     }
 
     /// The caller only reads the small marker file, without a lock: a clear of either process before the failure is written
-    /// still covers it, and one before it happened does not, see `CaptureFailureLog`.
+    /// still covers it, and one before it happened does not, see `CaptureFailureLog`. Only the first failure ever writes that
+    /// file, or adds an epoch to the files of an earlier version if the lock is free.
     /// Failures that arrive before the flush ends are written by it, so a taken lock is never waited for once per failure.
     static func addFailure(_ failure: CaptureFailure, in log: CaptureFailureLog) {
         guard log.pending.add(failure, latestClear: try? log.latestClear()) else { return }

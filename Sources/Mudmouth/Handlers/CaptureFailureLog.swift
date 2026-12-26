@@ -14,12 +14,15 @@ import Foundation
 /// so one that is written late is told apart from a new one whatever the clock says, also after the log itself was damaged.
 /// The log keeps the clear too, for when the marker file is lost. While that one is damaged nothing is read or added until
 /// the next clear.
+///
+/// The time before the first clear has a random epoch as well, started by the first failure. So when both files are lost,
+/// the new ones do not match any failure that happened before.
 struct CaptureFailureLog: Sendable {
     struct Contents: Codable, Equatable {
         /// The clears before the failures were written. Failures from before the latest clear are not there any more.
         /// 0 for the files of earlier versions, which may not have it.
         var clearGeneration = 0
-        /// The epoch of the latest clear, see `ClearMarker`.
+        /// The epoch of the latest clear, see `ClearMarker`. `nil` for the files of earlier versions, until the next failure.
         var clearEpoch: String?
         var failures: [CaptureFailure] = []
     }
@@ -28,8 +31,14 @@ struct CaptureFailureLog: Sendable {
     struct ClearMarker: Codable, Equatable {
         /// How many clears there were. Starts over when both files are damaged, so it does not identify a clear by itself.
         var clearGeneration = 0
-        /// A random value that no other clear has. `nil` when there was none yet, or only ones of earlier versions.
+        /// A random value that no other clear has, nor the time before the first one. `nil` when it is not known, for example
+        /// in the files of earlier versions. Two `nil` are not the same epoch, so a failure without one is never added.
         var clearEpoch: String?
+
+        /// The epoch of what happens after a number of clears of earlier versions, usually 0.
+        fileprivate static func starting(_ clearGeneration: Int) -> Self {
+            .init(clearGeneration: clearGeneration, clearEpoch: UUID().uuidString)
+        }
 
         /// The next clear. The count starts over instead of overflowing: only the epoch has to be new.
         fileprivate static func after(_ clearGeneration: Int) -> Self {
@@ -109,19 +118,70 @@ struct CaptureFailureLog: Sendable {
         return try JSONDecoder().decode(Contents.self, from: data)
     }
 
-    /// The latest clear by either process. Takes no lock and reads only the marker file, so this is quick enough for an
-    /// event loop. The log is read as well only while there is no marker file, which the next append writes.
-    /// Throws when the marker file is damaged or cannot be read.
+    /// The latest clear by either process, always with an epoch: the first one is started here when there is none yet.
+    ///
+    /// Usually reads only the marker file, so this is quick enough for an event loop. It never waits for the lock, which is
+    /// needed only once, to add an epoch to the files of an earlier version. Throws `SharedStoreLockError.lockTimeout` when it
+    /// is taken at that moment, and when the marker file is damaged, or cannot be read or written.
     func latestClear() throws -> ClearMarker {
         let files = try findFiles()
-        if let marker = try readMarker(in: files) {
+        let marker = try readMarker(in: files)
+        if let marker, marker.clearEpoch != nil {
             return marker
         }
-        do {
-            return try decode(files.fileURL).latestClear
-        } catch is DecodingError {
-            return .init()
+        let contents = try decodeForUpdate(in: files, marker: marker)
+        if contents.clearEpoch != nil {
+            return contents.latestClear
         }
+        if marker == nil, contents.failures.isEmpty {
+            return try createMarker(.starting(contents.clearGeneration), in: files)
+        }
+        return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: 0) { try prepareForUpdate(in: files).latestClear }
+    }
+
+    /// What is left of the log after the clear of the marker. A damaged file has nothing left to keep. One that cannot be read
+    /// may have, so this throws and it is not replaced.
+    private func decodeForUpdate(in files: Files, marker: ClearMarker?) throws -> Contents {
+        do {
+            return try decode(files.fileURL).after(marker)
+        } catch is DecodingError {
+            return .init(latestClear: marker ?? .init())
+        }
+    }
+
+    /// Reads the log and makes sure that both the result and the marker file have the same epoch. The lock must be held.
+    private func prepareForUpdate(in files: Files) throws -> Contents {
+        let marker = try readMarker(in: files)
+        var contents = try decodeForUpdate(in: files, marker: marker)
+        if contents.clearEpoch == nil {
+            contents = .init(latestClear: .starting(contents.clearGeneration), failures: contents.failures)
+            if !contents.failures.isEmpty {
+                // Before the marker, which would otherwise erase these failures of an earlier version.
+                try write(contents, to: files.fileURL)
+            }
+        }
+        guard marker != contents.latestClear else { return contents }
+        guard marker == nil else {
+            try write(contents.latestClear, to: files.markerURL)
+            return contents
+        }
+        // So that the clear is still known when the log is lost too.
+        return try contents.after(createMarker(contents.latestClear, in: files))
+    }
+
+    /// Writes the marker file unless there is one, and returns the one that is there. `latestClear()` does this without the
+    /// lock, so a marker that another thread or process wrote meanwhile is never replaced: a failure may already carry it.
+    private func createMarker(_ marker: ClearMarker, in files: Files) throws -> ClearMarker {
+        // Written elsewhere first, so that nobody ever reads a part of it.
+        let temporaryURL = files.markerURL.appendingPathExtension(UUID().uuidString)
+        defer { unlink(temporaryURL.path) }
+        try write(marker, to: temporaryURL)
+        if renamex_np(temporaryURL.path, files.markerURL.path, UInt32(RENAME_EXCL)) == 0 {
+            return marker
+        }
+        let error = POSIXError(.init(rawValue: errno) ?? .EIO)
+        guard error.code == .EEXIST, let marker = try readMarker(in: files), marker.clearEpoch != nil else { throw error }
+        return marker
     }
 
     /// `nil` only when there is no marker file. One that is damaged or cannot be read throws instead: which clear was the
@@ -141,30 +201,20 @@ struct CaptureFailureLog: Sendable {
         try append([.init(failure: failure, latestClear: latestClear())])
     }
 
-    /// Adds the failures, oldest first, except for those that happened before the log was cleared. Returns whether any was
-    /// added. Throws without adding any when the marker file is damaged or cannot be read, until the next clear replaces it,
-    /// and `SharedStoreLockError.lockTimeout` when the lock stays taken. While the pending failures are drained, the lock is
-    /// waited for until their deadline instead, after which this throws `SharedStoreLockError.cancelled`.
+    /// Adds the failures, oldest first, except for those that happened before the log was cleared or both files were lost, or
+    /// for which that is not known. Returns whether any was added. Throws without adding any when the marker file is damaged
+    /// or cannot be read, until the next clear replaces it, and `SharedStoreLockError.lockTimeout` when the lock stays taken.
+    /// While the pending failures are drained, the lock is waited for until their deadline instead, after which this throws
+    /// `SharedStoreLockError.cancelled`.
     func append(_ failures: [PendingFailure]) throws -> Bool {
         let files = try findFiles()
         let timeout = pending.drainDeadline == nil ? appendTimeout : nil
         // Asked again for every attempt, because the drain may begin while this is waiting.
         let shouldCancel = { pending.drainDeadline.map { $0 <= .now } ?? false }
         return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: timeout, shouldCancel: shouldCancel) {
-            let marker = try readMarker(in: files)
-            var contents: Contents
-            do {
-                contents = try decode(files.fileURL).after(marker)
-            } catch is DecodingError {
-                // A damaged file has nothing left to keep. One that cannot be read may have, so it is not replaced.
-                contents = .init(latestClear: marker ?? .init())
-            }
+            var contents = try prepareForUpdate(in: files)
             let latestClear = contents.latestClear
-            if marker != latestClear {
-                // So that the clear is still known when the log is lost too.
-                try write(latestClear, to: files.markerURL)
-            }
-            let added = failures.filter { $0.latestClear == latestClear }.map(\.failure)
+            let added = failures.filter { $0.latestClear.clearEpoch != nil && $0.latestClear == latestClear }.map(\.failure)
             guard !added.isEmpty else { return false }
             contents.failures = (contents.failures + added).suffix(Self.maxFailures)
             try write(contents, to: files.fileURL)
@@ -219,8 +269,8 @@ extension CaptureFailureLog.Contents {
         failures = try container.decodeIfPresent([CaptureFailure].self, forKey: .failures) ?? []
     }
 
-    fileprivate init(latestClear: CaptureFailureLog.ClearMarker) {
-        self.init(clearGeneration: latestClear.clearGeneration, clearEpoch: latestClear.clearEpoch)
+    fileprivate init(latestClear: CaptureFailureLog.ClearMarker, failures: [CaptureFailure] = []) {
+        self.init(clearGeneration: latestClear.clearGeneration, clearEpoch: latestClear.clearEpoch, failures: failures)
     }
 
     fileprivate var latestClear: CaptureFailureLog.ClearMarker {

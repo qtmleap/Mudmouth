@@ -263,7 +263,8 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertEqual(try log.read().failures.map(\.host), ["/later"])
     }
 
-    func testFailuresWithoutASharedContainerAreWrittenWithTheNextOne() throws {
+    /// Whether they were erased since cannot be told, see `CaptureFailureEpochTests`. The next one is not held up by them.
+    func testFailuresFromBeforeTheSharedContainerWasFoundAreDroppedWithTheNextOne() throws {
         let directory = try makeDirectory()
         let found = OSAllocatedUnfairLock<URL?>(initialState: nil)
         let log = CaptureFailureLog(findSharedDirectory: { found.withLock { $0 } })
@@ -276,7 +277,7 @@ public final class CaptureFailureLogTests: XCTestCase {
         ProxyRecorder.addFailure(failure("60"), in: log)
         ProxyRecorder.failuresQueue.sync {}
         XCTAssertTrue(log.pending.isEmpty)
-        XCTAssertEqual(try log.read().failures.map(\.host), (11 ... 60).map(String.init))
+        XCTAssertEqual(try log.read().failures.map(\.host), ["60"])
     }
 
     // MARK: - Shared container

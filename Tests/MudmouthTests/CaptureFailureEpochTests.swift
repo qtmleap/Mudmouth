@@ -7,6 +7,7 @@
 
 import Foundation
 @testable import Mudmouth
+import os
 import XCTest
 
 /// The number of clears starts over when both files are damaged. A failure from before must still not come back.
@@ -39,6 +40,72 @@ public final class CaptureFailureEpochTests: XCTestCase {
                 XCTAssertEqual(try log.read().failures.map(\.host), ["/new", "/next"], damage.name)
             }
         }
+    }
+
+    /// Without any file nothing tells how often the log was cleared, so what was captured before the first clear must not
+    /// match the state of a log that was never cleared.
+    func testAFailureFromBeforeTheFirstClearStaysErasedWhenBothFilesWereLost() throws {
+        let log = try CaptureFailureLog(directory: makeDirectory())
+        let captured = try PendingFailure(failure: failure("/erased"), latestClear: log.latestClear())
+        XCTAssertEqual(captured.latestClear.clearGeneration, 0)
+        XCTAssertNotNil(captured.latestClear.clearEpoch)
+        // One that never knew an epoch, for example because the files were unavailable.
+        let unknown = PendingFailure(failure: failure("/unknown"), latestClear: .init())
+
+        for buffered in [captured, unknown] {
+            _ = try log.clear()
+            try FileManager.default.removeItem(at: markerURL(of: log))
+            try FileManager.default.removeItem(at: log.fileURL)
+            XCTAssertFalse(try log.append([buffered]), buffered.failure.host)
+            XCTAssertFalse(try FileManager.default.fileExists(atPath: log.fileURL.path), buffered.failure.host)
+            // Neither once the new epoch is known.
+            XCTAssertFalse(try log.append([buffered]), buffered.failure.host)
+
+            let next = try PendingFailure(failure: failure("/new"), latestClear: log.latestClear())
+            XCTAssertEqual(next.latestClear.clearGeneration, 0)
+            XCTAssertNotEqual(next.latestClear.clearEpoch, captured.latestClear.clearEpoch)
+            XCTAssertTrue(try log.append([buffered, next]), buffered.failure.host)
+            XCTAssertEqual(try log.read().failures.map(\.host), ["/new"], buffered.failure.host)
+        }
+    }
+
+    /// Reading starts no epoch, and neither the lock nor another process that starts one at the same time gets in the way.
+    func testTheFirstEpochIsStartedOnceAndNeverReplaced() throws {
+        let directory = try makeDirectory()
+        let log = CaptureFailureLog(directory: directory)
+        XCTAssertEqual(try log.read(), .init())
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+
+        let epochs = OSAllocatedUnfairLock<[String?]>(initialState: [])
+        try SharedStoreLock.withLock(lockURL: directory.appendingPathComponent("mudmouth-failures.lock")) {
+            DispatchQueue.concurrentPerform(iterations: 40) { _ in
+                let epoch = try? CaptureFailureLog(directory: directory).latestClear().clearEpoch
+                epochs.withLock { $0.append(epoch) }
+            }
+        }
+        let started = try XCTUnwrap(log.latestClear().clearEpoch)
+        XCTAssertEqual(epochs.withLock { $0 }, .init(repeating: started, count: 40))
+        XCTAssertTrue(try log.append(failure("/new")))
+        XCTAssertEqual(try log.read().clearEpoch, started)
+        // No temporary file is left behind.
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(),
+            ["mudmouth-failures.json", "mudmouth-failures.json.cleared", "mudmouth-failures.lock"],
+        )
+    }
+
+    /// The files of an earlier version can only be changed with the lock, which the event loop must not wait for.
+    func testAddingAnEpochToTheFilesOfAnEarlierVersionDoesNotWaitForTheLock() throws {
+        let directory = try makeDirectory()
+        let log = CaptureFailureLog(directory: directory)
+        let stored = try XCTUnwrap(String(data: JSONEncoder().encode([failure("/stored")]), encoding: .utf8))
+        try Data(#"{"failures":\#(stored)}"#.utf8).write(to: log.fileURL)
+        try SharedStoreLock.withLock(lockURL: directory.appendingPathComponent("mudmouth-failures.lock")) {
+            XCTAssertThrowsError(try log.latestClear()) { XCTAssertEqual($0 as? SharedStoreLockError, .lockTimeout) }
+        }
+        XCTAssertNil(try log.read().clearEpoch)
+        XCTAssertTrue(try log.append(failure("/new")))
+        XCTAssertEqual(try log.read().failures.map(\.host), ["/stored", "/new"])
     }
 
     /// The process ended after it wrote the marker, and the log can be read again.
@@ -75,9 +142,17 @@ public final class CaptureFailureEpochTests: XCTestCase {
             if hasMarker {
                 try Data(#"{"clearGeneration":3}"#.utf8).write(to: markerURL(of: log))
             }
-            XCTAssertEqual(try log.latestClear(), .init(clearGeneration: 3))
             XCTAssertNil(try log.read().clearEpoch)
+            XCTAssertEqual(try log.read().failures.map(\.host), ["/stored"])
+
+            // The first failure of this version adds an epoch without erasing what is there.
             let buffered = try PendingFailure(failure: failure("/buffered"), latestClear: log.latestClear())
+            XCTAssertEqual(buffered.latestClear.clearGeneration, 3)
+            XCTAssertNotNil(buffered.latestClear.clearEpoch)
+            XCTAssertEqual(try log.latestClear(), buffered.latestClear)
+            XCTAssertEqual(try log.read().clearEpoch, buffered.latestClear.clearEpoch)
+            XCTAssertEqual(try log.read().failures.map(\.host), ["/stored"])
+            XCTAssertFalse(try log.append([.init(failure: failure("/unknown"), latestClear: .init(clearGeneration: 3))]))
             XCTAssertTrue(try log.append([buffered]))
             XCTAssertEqual(try log.read().failures.map(\.host), ["/stored", "/buffered"])
 
@@ -105,7 +180,9 @@ public final class CaptureFailureEpochTests: XCTestCase {
                     if isInLog {
                         try Data("{\(clear),\"failures\":[]}".utf8).write(to: log.fileURL)
                     }
-                    XCTAssertEqual(try log.latestClear(), .init(clearGeneration: max(0, count), clearEpoch: epoch), name)
+                    XCTAssertEqual(try log.latestClear().clearGeneration, max(0, count), name)
+                    let started = try XCTUnwrap(log.latestClear().clearEpoch, name)
+                    XCTAssertEqual(started, epoch ?? started, name)
                     XCTAssertTrue(try log.append(failure("/erased")), name)
                     let buffered = try PendingFailure(failure: failure("/buffered"), latestClear: log.latestClear())
 
@@ -113,7 +190,7 @@ public final class CaptureFailureEpochTests: XCTestCase {
                     let latest = try log.latestClear()
                     XCTAssertEqual(latest.clearGeneration, next, name)
                     XCTAssertNotNil(latest.clearEpoch, name)
-                    XCTAssertNotEqual(latest.clearEpoch, epoch, name)
+                    XCTAssertNotEqual(latest.clearEpoch, started, name)
                     XCTAssertFalse(try log.append([buffered]), name)
                     XCTAssertEqual(try log.read(), .init(clearGeneration: next, clearEpoch: latest.clearEpoch), name)
 

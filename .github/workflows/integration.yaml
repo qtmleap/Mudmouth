@@ -1,6 +1,11 @@
 name: Continuous Integration
 on:
   push:
+permissions:
+  contents: read
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}"
+  cancel-in-progress: true
 jobs:
   commitlint:
     name: CommitLint

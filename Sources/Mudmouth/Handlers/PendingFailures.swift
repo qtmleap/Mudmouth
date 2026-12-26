@@ -38,8 +38,9 @@ final class PendingFailures: Sendable {
     }
 
     /// Never waits for the lock of the log or the disk. Returns whether the caller has to schedule a flush.
-    /// - Parameter latestClear: `nil` when it cannot be read. The last known one is used then, or that of a log that was
-    ///   never cleared: a clear that went unnoticed must cover the failure, even if it might have happened afterwards.
+    /// - Parameter latestClear: `nil` when it cannot be read. The last known one is used then: a clear that went unnoticed must
+    ///   cover the failure, even if it might have happened afterwards. Without a known one, the failure is dropped once the
+    ///   log can be written, because whether it was erased since cannot be told.
     func add(_ failure: CaptureFailure, latestClear: CaptureFailureLog.ClearMarker?) -> Bool {
         state.withLock { state in
             state.latestClear = latestClear ?? state.latestClear
