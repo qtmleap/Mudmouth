@@ -168,6 +168,19 @@ public enum HTTP {
             rawHeadersData = head.headers.fieldsData
         }
 
+        /// Everything that is stored, including the ID.
+        init(copying other: Request) {
+            id = other.id
+            version = other.version
+            host = other.host
+            path = other.path
+            header = other.header
+            method = other.method
+            data = other.data
+            rawHeadersData = other.rawHeadersData
+            isBodyTruncated = other.isBodyTruncated
+        }
+
         func add(_ buffer: ByteBuffer) {
             let chunk = HTTP.recordableBytes(of: buffer, recorded: data?.count ?? 0)
             if buffer.readableBytes > chunk?.count ?? 0 {
@@ -216,6 +229,17 @@ public enum HTTP {
             header = head.headers.data
             data = nil
             rawHeadersData = head.headers.fieldsData
+        }
+
+        /// Everything that is stored, including the ID.
+        init(copying other: Response) {
+            id = other.id
+            header = other.header
+            data = other.data
+            code = other.code
+            phrase = other.phrase
+            rawHeadersData = other.rawHeadersData
+            isBodyTruncated = other.isBodyTruncated
         }
 
         func add(_ buffer: ByteBuffer) {
@@ -352,32 +376,6 @@ public struct HTTPHeader: Identifiable, Hashable {
 
     public let key: String
     public let value: String
-}
-
-extension HTTP.Parameters {
-    var fields: [HeaderField] {
-        values.map { HeaderField(name: $0.key, value: $0.value) }.sorted { $0.name < $1.name }
-    }
-}
-
-extension [HeaderField] {
-    var setCookies: [String] {
-        filter { $0.name.lowercased() == "set-cookie" }.map(\.value)
-    }
-}
-
-extension HTTPHeaders {
-    var fieldsData: Data? {
-        try? JSONEncoder().encode(map { HeaderField(name: $0.name, value: $0.value) })
-    }
-
-    var dictionary: [String: String] {
-        Dictionary(map { ($0.name, $0.value) }, uniquingKeysWith: { "\($0); \($1)" })
-    }
-
-    var data: Data {
-        try! JSONSerialization.data(withJSONObject: dictionary)
-    }
 }
 
 public extension RecordGroup {

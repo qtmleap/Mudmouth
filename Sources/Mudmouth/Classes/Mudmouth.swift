@@ -57,6 +57,9 @@ public final class Mudmouth {
     let generator: UINotificationFeedbackGenerator = .init()
     private var timer: Timer?
     private let loadManagers: @MainActor () async throws -> [NETunnelProviderManager]
+    private let evaluateCertificateStatus: @Sendable (CAIdentity) async -> CertificateStatus
+    /// 証明書の状態の確認を始めた回数。最後に始めた確認の結果だけを反映する
+    @ObservationIgnored private var certificateStatusGeneration = 0
 
     /// Nintendo Switch Appがインストールされているかどうか
     /// NOTE: 一度アプリがバックグラウンドになるので、フォアグラウンドになったときにチェックすれば良い
@@ -163,7 +166,7 @@ public final class Mudmouth {
         let keyPair: KeyPair = try generateSiteKeyPair(hosts: options.targets(keyPath: \.capture))
         #if !targetEnvironment(simulator)
         // シミュレータではCAを信頼できないので、FirstLaunchViewと同様に確認しない
-        try requireTrustedCertificate()
+        try await requireTrustedCertificate()
         #endif
         // VPN設定を有効化する
         manager.isEnabled = true
@@ -189,10 +192,42 @@ public final class Mudmouth {
 
     /// CA証明書の信頼状態を確認し直し、信頼されていなければ開始を中止する
     /// NOTE: 信頼されていないCAで開始すると、対象ホストへの通信がすべて失敗する
-    func requireTrustedCertificate() throws {
-        isTrusted = getTrusted()
-        guard isTrusted else {
+    /// NOTE: 待っている間に別の確認が始まっても、自分で確認した結果で判断する
+    func requireTrustedCertificate() async throws {
+        let checked = certificate
+        let status = await refreshCertificateStatus().value
+        // 待っている間にCAが再生成された場合、開始に使う証明書は古いCAで発行したものになる
+        guard status.isTrusted, certificate == checked else {
             throw MudmouthError.certificateNotTrusted
+        }
+    }
+
+    /// CA証明書の状態を確認し直す。評価はメインスレッドの外で行い、終わるまでは現在の値を維持する
+    /// - Returns: この確認の結果。後から始まった確認がある場合、`isVerified`と`isTrusted`には反映されない
+    @discardableResult
+    func refreshCertificateStatus() -> Task<CertificateStatus, Never> {
+        certificateStatusGeneration += 1
+        let generation = certificateStatusGeneration
+        guard let caIdentity else {
+            updateCertificateStatus(.init())
+            return Task { .init() }
+        }
+        return Task { [evaluateCertificateStatus] in
+            let status = await Task.detached(priority: .userInitiated) { await evaluateCertificateStatus(caIdentity) }.value
+            if generation == certificateStatusGeneration {
+                updateCertificateStatus(status)
+            }
+            return status
+        }
+    }
+
+    private func updateCertificateStatus(_ status: CertificateStatus) {
+        // 同じ値の代入で画面を再描画させない
+        if isVerified != status.isVerified {
+            isVerified = status.isVerified
+        }
+        if isTrusted != status.isTrusted {
+            isTrusted = status.isTrusted
         }
     }
 
@@ -206,8 +241,9 @@ public final class Mudmouth {
     /// CA証明書を再生成する。失敗した場合は現在のCAを維持する
     func regenerateCAKeyPair() throws {
         try updateCAIdentity(caStore.regenerate())
-        isVerified = getVerified()
-        isTrusted = getTrusted()
+        // 以前のCAの状態を新しいCAのものとして見せない
+        updateCertificateStatus(.init())
+        refreshCertificateStatus()
     }
 
     /// CA証明書を読み込む。保存項目が一つも存在しない場合だけ新規生成する
@@ -240,15 +276,7 @@ public final class Mudmouth {
         guard let caIdentity else {
             throw caLoadError ?? .caUnavailable
         }
-        // サイト用の鍵
-        let privateKey: Certificate.PrivateKey = .default
-        let certificate: Certificate = try .init(
-            publicKey: privateKey.publicKey,
-            issuerPrivateKey: caIdentity.privateKey,
-            issuer: caIdentity.certificate,
-            hosts: hosts,
-        )
-        return .init(certificate: certificate, privateKey: privateKey)
+        return try Self.siteKeyPair(hosts: hosts, issuer: caIdentity)
     }
 
     /// NOTE: ライブラリを利用するアプリのバンドルIDで初期化
@@ -260,6 +288,7 @@ public final class Mudmouth {
         storage: any CAIdentityStorage,
         permittedDNSDomains: [String] = Mudmouth.defaultPermittedDNSDomains,
         observeLifecycle: Bool = true,
+        evaluateCertificateStatus: @escaping @Sendable (CAIdentity) async -> CertificateStatus = { Mudmouth.evaluateCertificateStatus(of: $0) },
         loadManagers: @escaping @MainActor () async throws -> [NETunnelProviderManager] = {
             try await NETunnelProviderManager.loadAllFromPreferences()
         },
@@ -270,6 +299,7 @@ public final class Mudmouth {
         SwiftyLogger.debug("Mudmouth: Initializing in RELEASE mode")
         #endif
         self.loadManagers = loadManagers
+        self.evaluateCertificateStatus = evaluateCertificateStatus
         caStore = .init(storage: storage, permittedDNSDomains: permittedDNSDomains)
         reloadCAIdentity()
         guard observeLifecycle else {
@@ -326,8 +356,7 @@ public final class Mudmouth {
         SwiftyLogger.debug("Interceptor: DidBecomeActiveNotification")
         reloadCAIdentityIfNeeded()
         isAPPInstalled = getAppInstalled()
-        isVerified = getVerified()
-        isTrusted = getTrusted()
+        refreshCertificateStatus()
         Task(priority: .background, operation: {
             self.isAuthorized = try await getAuthorized()
             // VPN設定を読み込んでマネージャをロードする
@@ -345,53 +374,6 @@ extension Mudmouth {
     private func getAppInstalled() -> Bool {
         SwiftyLogger.debug("Checking if Nintendo Switch Online App is installed")
         return UIApplication.shared.canOpenURL(URL(string: "com.nintendo.znca://")!)
-    }
-
-    /// 証明書がインストールされているかどうかをチェックする
-    /// NOTE: いつ呼んでも大丈夫でした
-    /// - Returns: <#description#>
-    private func getVerified() -> Bool {
-        SwiftyLogger.debug("Checking if certificate is installed")
-        guard let der = certificate?.derRepresentation else {
-            return false
-        }
-        let secCertificate = SecCertificateCreateWithData(nil, der as CFData)!
-        let policy = SecPolicyCreateBasicX509()
-        var trust: SecTrust?
-        let status = SecTrustCreateWithCertificates(secCertificate, policy, &trust)
-        guard status == errSecSuccess, let trust else {
-            return false
-        }
-        var error: CFError?
-        return SecTrustEvaluateWithError(trust, &error)
-    }
-
-    /// 証明書が信頼されているかどうかをチェックする
-    /// NOTE: 少し時間を置かないとチェックされない
-    /// NOTE: 別のトリガーを用意したほうがいい気もする
-    /// NOTE: 発行してすぐの証明書は時間の関係でnotValidBeforeがtrueになってしまうのが原因
-    /// NOTE: めんどくさいのでその日の00:00:00をnotValidBeforeに設定しているので、相当タイミングが悪くないと一回も失敗しないはず
-    /// - Returns: <#description#>
-    private func getTrusted() -> Bool {
-        SwiftyLogger.debug("Checking if certificate is trusted")
-        guard let caCertificate = certificate else {
-            return false
-        }
-        let probeHost = Self.trustProbeHost(for: caCertificate)
-        guard let keyPair = try? generateSiteKeyPair(hosts: [probeHost]),
-              let certificate = SecCertificateCreateWithData(nil, keyPair.certificate.derRepresentation as CFData)
-        else {
-            SwiftyLogger.error("Failed to create certificate from DER representation")
-            return false
-        }
-        var trust: SecTrust?
-        let policy = SecPolicyCreateSSL(true, probeHost as NSString)
-        let status = SecTrustCreateWithCertificates(certificate, policy, &trust)
-        guard status == errSecSuccess, let trust else {
-            return false
-        }
-        var error: CFError?
-        return SecTrustEvaluateWithError(trust, &error)
     }
 
     /// 通知が許可されているかをチェックする

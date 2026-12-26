@@ -35,7 +35,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/lint-tools"
           curl -fsSL https://github.com/realm/SwiftLint/releases/download/0.59.1/portable_swiftlint.zip -o "$RUNNER_TEMP/swiftlint.zip"
-          curl -fsSL https://github.com/nicklockwood/SwiftFormat/releases/download/0.63.0/swiftformat.zip -o "$RUNNER_TEMP/swiftformat.zip"
+          curl -fsSL https://github.com/nicklockwood/SwiftFormat/releases/download/0.64.8/swiftformat.zip -o "$RUNNER_TEMP/swiftformat.zip"
           unzip -oq "$RUNNER_TEMP/swiftlint.zip" -d "$RUNNER_TEMP/lint-tools"
           unzip -oq "$RUNNER_TEMP/swiftformat.zip" -d "$RUNNER_TEMP/lint-tools"
           echo "$RUNNER_TEMP/lint-tools" >> "$GITHUB_PATH"
@@ -46,8 +46,8 @@ jobs:
         run: |
           swiftformat . --lint
   ios-test:
-    name: iOS package build and tests (Xcode 27)
-    runs-on: xcode-27
+    name: iOS package build and tests
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - name: Checkout

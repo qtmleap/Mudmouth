@@ -280,9 +280,7 @@ extension ProxyRecorder {
         var descriptor = FetchDescriptor<Record>(predicate: predicate, sortBy: [SortDescriptor(\Record.capturedAt)])
         descriptor.fetchLimit = min(excess, batch)
         let records = try context.fetch(descriptor)
-        for record in records {
-            try delete(record, in: context)
-        }
+        try delete(records, in: context)
         return !records.isEmpty && excess > records.count
     }
 
@@ -297,13 +295,17 @@ extension ProxyRecorder {
         descriptor.fetchLimit = batch
         var freed = (records: 0, bytes: 0)
         var hosts: Set<String> = []
+        var records: [Record] = []
         for record in try context.fetch(descriptor) {
             guard freed.bytes < bytes else { break }
             freed.records += 1
             freed.bytes += record.storedByteCount
-            hosts.insert(record.request.host)
-            try delete(record, in: context, save: save)
+            if let host = record.host?.host {
+                hosts.insert(host)
+            }
+            records.append(record)
         }
+        try delete(records, in: context, save: save)
         // Unlike the limit of one host, this one can remove everything a host had.
         for host in hosts where try context.fetchCount(FetchDescriptor<Record>(predicate: #Predicate { $0.request.host == host })) == 0 {
             for group in try context.fetch(FetchDescriptor<RecordGroup>(predicate: #Predicate { $0.host == host })) {
@@ -337,9 +339,28 @@ extension ProxyRecorder {
         return records.reduce(0) { $0 + $1.storedByteCount }
     }
 
+    /// Deletes the records in as few transactions as possible. Deleting loads both bodies, so one transaction ends once it
+    /// holds about as much as a single exchange can have: the tunnel has a small memory limit.
     private static func delete(
-        _ record: Record, in context: ModelContext, save: (ModelContext) throws -> Void = { try $0.save() },
+        _ records: [Record], in context: ModelContext, save: (ModelContext) throws -> Void = { try $0.save() },
     ) throws {
+        var bytes = 0
+        for record in records {
+            // Records of older versions are not measured yet, so they may be as large as possible.
+            let size = record.storedByteCount > 0 ? record.storedByteCount : SaveBatch.maxBytes
+            if bytes > 0, bytes + size > SaveBatch.maxBytes {
+                try save(context)
+                bytes = 0
+            }
+            bytes += size
+            delete(record, in: context)
+        }
+        if bytes > 0 {
+            try save(context)
+        }
+    }
+
+    private static func delete(_ record: Record, in context: ModelContext) {
         // Delete the messages explicitly too: they hold the captured secrets and must not be orphaned.
         let (request, response) = (record.request, record.response)
         // Load them first. SwiftData aborts the process when a failed deletion of an object that was never loaded is
@@ -348,7 +369,5 @@ extension ProxyRecorder {
         context.delete(record)
         context.delete(request)
         context.delete(response)
-        // Deleting loads both bodies, so save each one to avoid holding several in memory.
-        try save(context)
     }
 }

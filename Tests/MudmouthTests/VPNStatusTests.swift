@@ -245,8 +245,11 @@ public final class VPNStatusTests: XCTestCase {
 
     // MARK: - Certificate trust
 
-    func testUntrustedCertificateIsRejected() {
-        XCTAssertThrowsError(try makeMudmouth { [] }.requireTrustedCertificate()) { error in
+    func testUntrustedCertificateIsRejected() async {
+        do {
+            try await makeMudmouth { [] }.requireTrustedCertificate()
+            XCTFail("Nothing trusts the certificate")
+        } catch {
             XCTAssertEqual(error as? MudmouthError, .certificateNotTrusted)
             XCTAssertNotEqual(error.localizedDescription, "ERROR_CERTIFICATE_NOT_TRUSTED")
         }

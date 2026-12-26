@@ -78,6 +78,8 @@ final class RecordStore: @unchecked Sendable {
         self.operations = operations
         self.lockURL = lockURL
         self.lockTimeout = lockTimeout
+        // So that the event loop only has to read it. Tried again for every exchange if this fails.
+        _ = try? HistoryErasureEpoch.ensureCurrent(epochURL: epochURL)
     }
 
     /// `nil` when the history cannot be opened: the tunnel then forwards traffic without recording it.
@@ -100,7 +102,8 @@ final class RecordStore: @unchecked Sendable {
 
     /// Saves one exchange after the ones enqueued before, without blocking the caller. `completion` runs on the queue.
     /// Once the store is drained, the exchange is lost, which is flagged and counted. The caller only reads the small file
-    /// of the epoch, without a lock: an erasure of the history before the exchange is saved still covers it.
+    /// of the epoch, without a lock: an erasure of the history before the exchange is saved still covers it. The file is
+    /// written only when it is missing.
     func enqueue(
         _ message: HTTP.MessageContainer,
         isCounted: Bool = false,
@@ -108,74 +111,95 @@ final class RecordStore: @unchecked Sendable {
         completion: @escaping @Sendable (UUID?) -> Void,
     ) {
         let notifier = HistoryChangeNotifier.shared
-        let epoch = Result { try HistoryErasureEpoch.current(epochURL: epochURL) }
-        // The user does not want an erased exchange any more, just like one without consent.
-        let isWanted: @Sendable () -> Bool = { [epochURL] in
-            isConsentGranted() && !Self.isErased(since: epoch, epochURL: epochURL)
-        }
-        let pending = PendingSaves.Save(isCounted: isCounted, isWanted: isWanted)
-        let isAccepted = pendingSaves.add(pending) { id in
+        let epoch = Result { try HistoryErasureEpoch.ensureCurrent(epochURL: epochURL) }
+        let pending = PendingSaves.Save(
+            message: message,
+            epoch: epoch,
+            isCounted: isCounted,
+            // The user does not want an erased exchange any more, just like one without consent.
+            isWanted: { [epochURL] in isConsentGranted() && !Self.isErased(since: epoch, epochURL: epochURL) },
+            completion: { id in HistoryChangeNotifier.$shared.withValue(notifier) { completion(id) } },
+        )
+        // Often finds nothing left to do, because the one before saved this exchange too.
+        let isAccepted = pendingSaves.add(pending) {
             writer.queue.async { [self] in
-                HistoryChangeNotifier.$shared.withValue(notifier) {
-                    completion(pendingSaves.start(id) ? save(message, id: id, epoch: epoch, isWanted: isWanted) : nil)
-                }
+                HistoryChangeNotifier.$shared.withValue(notifier) { saveWaiting() }
             }
         }
         if !isAccepted {
-            flagAbandoned([pending])
-            writer.queue.async { completion(nil) }
+            giveUp([pending])
         }
     }
 
-    /// Whether the history was erased after `epoch`. `false` when that is unknown: such an exchange is not saved either, but
-    /// as a loss, so that a damaged file does not go unnoticed.
-    private static func isErased(since epoch: Result<String?, any Error>, epochURL: URL?) -> Bool {
-        do {
-            return try HistoryErasureEpoch.current(epochURL: epochURL) != epoch.get()
-        } catch {
-            return false
-        }
+    /// Whether the history was erased after `epoch`. `false` when that is unknown, also because there is no file any more:
+    /// such an exchange is not saved either, but as a loss, so that a lost or damaged file does not go unnoticed.
+    private static func isErased(since epoch: Result<String, any Error>, epochURL: URL?) -> Bool {
+        guard let current = try? HistoryErasureEpoch.current(epochURL: epochURL), let epoch = try? epoch.get() else { return false }
+        return current != epoch
     }
 
-    /// Saves one exchange and returns its record ID, or `nil` after flagging and counting the loss. An exchange is lost
-    /// when the lock stays taken for longer than `lockTimeout`, or until the deadline of a drain, or when it is unknown
-    /// whether the history was erased since. Without consent or after an erasure nothing is saved, which is not a loss.
-    private func save(
-        _ message: HTTP.MessageContainer, id: Int, epoch: Result<String?, any Error>, isWanted: () -> Bool,
-    ) -> UUID? {
-        defer { pendingSaves.finish(id) }
-        guard isWanted() else { return nil }
-        let host = message.request.host
-        let bytes = message.request.storedByteCount + message.response.storedByteCount
-        do {
-            // Covers pruning too: the app may be deleting the same oldest records.
-            let saved = try withStoreLock {
-                try saveLocked(message, epoch: epoch, isWanted: isWanted).map { id in
-                    unprunedHosts.insert(host)
-                    return (id: id, retention: enforceLimits(adding: bytes))
+    /// Saves the exchanges that wait, up to the limits of one batch, and completes each of them, oldest first. An exchange
+    /// is lost, flagged and counted when the lock stays taken for longer than `lockTimeout`, or until the deadline of a drain,
+    /// or when it is unknown whether the history was erased since. Without consent or after an erasure nothing is saved,
+    /// which is not a loss.
+    private func saveWaiting() {
+        let saves = pendingSaves.start(limit: SaveBatch.maxExchanges, maxBytes: SaveBatch.maxBytes)
+        let wanted = saves.filter { $0.isWanted() }
+        var outcomes: [Int: SaveBatch.Outcome] = [:]
+        var retention = Retention()
+        if !wanted.isEmpty {
+            do {
+                // Covers pruning too: the app may be deleting the same oldest records.
+                try withStoreLock {
+                    outcomes = saveLocked(wanted)
+                    let saved = wanted.filter { outcomes[$0.id]?.recordID != nil }
+                    guard !saved.isEmpty else { return }
+                    unprunedHosts.formUnion(saved.map(\.message.request.host))
+                    retention = enforceLimits(adding: saved.reduce(0) { $0 + $1.byteCount })
                 }
+            } catch {
+                outcomes = .init(uniqueKeysWithValues: wanted.map { ($0.id, .lost(.saveFailed)) })
             }
-            guard let (recordID, retention) = saved else { return nil }
-            pendingSaves.finish(id)
-            if retention.isFailed {
-                ProxyRecorder.setRecordingError(.retentionFailed, in: defaults)
-            } else {
-                ProxyRecorder.clearRecordingError(in: defaults)
-            }
-            if retention.hasMore {
-                scheduleFollowUp()
-            }
-            HistoryChangeNotifier.shared.historyDidChange()
-            return recordID
-        } catch {
-            // An exchange that must not be recorded any more is not a loss, however the attempt ended.
-            // A drain that gave up on this one has counted it already.
-            if let pending = pendingSaves.finish(id), isWanted() {
-                let reason = (error as? SaveFailure)?.reason ?? .saveFailed
-                ProxyRecorder.flagLostExchange(reason, isCounted: pending.isCounted, in: defaults)
-            }
-            return nil
         }
+        for save in saves {
+            finish(save, outcome: outcomes[save.id] ?? .unwanted, retention: retention)
+        }
+        if retention.hasMore {
+            scheduleFollowUp()
+        }
+        if outcomes.values.contains(where: { $0.recordID != nil }) {
+            HistoryChangeNotifier.shared.historyDidChange()
+        }
+    }
+
+    private func saveLocked(_ saves: [PendingSaves.Save]) -> [Int: SaveBatch.Outcome] {
+        let batch = SaveBatch(saving: saves, in: writer.context, epochURL: epochURL, operations: operations) { [pendingSaves] in
+            pendingSaves.isPending($0.id)
+        }
+        for save in saves where batch.outcomes[save.id]?.recordID != nil {
+            // A drain that ends while the limits are enforced must not count it as lost.
+            pendingSaves.finish(save.id)
+        }
+        return batch.outcomes
+    }
+
+    private func finish(_ save: PendingSaves.Save, outcome: SaveBatch.Outcome, retention: Retention) {
+        let isPending = pendingSaves.finish(save.id)
+        switch outcome {
+            case .saved where retention.isFailed:
+                ProxyRecorder.setRecordingError(.retentionFailed, in: defaults)
+            case .saved:
+                ProxyRecorder.clearRecordingError(in: defaults)
+            case let .lost(reason):
+                // An exchange that must not be recorded any more is not a loss, however the attempt ended.
+                // A drain that gave up on this one has counted it already.
+                if isPending, save.isWanted() {
+                    ProxyRecorder.flagLostExchange(reason, isCounted: save.isCounted, in: defaults)
+                }
+            case .unwanted:
+                break
+        }
+        save.completion(outcome.recordID)
     }
 
     /// Waits for the lock of the history, but only looks once whether it is free while the last wait is known to have
@@ -200,55 +224,8 @@ final class RecordStore: @unchecked Sendable {
         }
     }
 
-    private struct SaveFailure: Error {
-        let reason: ProxyRecorder.RecordingError
-    }
-
-    /// Returns `nil` without saving anything when the consent was withdrawn, or the history erased, while waiting for the
-    /// lock or since. Throws when it is unknown whether the history was erased. That cannot change while the lock is held.
-    private func saveLocked(
-        _ message: HTTP.MessageContainer, epoch: Result<String?, any Error>, isWanted: () -> Bool,
-    ) throws -> UUID? {
-        do {
-            guard try HistoryErasureEpoch.current(epochURL: epochURL) == epoch.get() else { return nil }
-        } catch {
-            throw SaveFailure(reason: .saveFailed)
-        }
-        guard isWanted() else { return nil }
-        let context = writer.context
-        let host = message.request.host
-        let group: RecordGroup?
-        do {
-            group = try operations.findGroup(host, context)
-        } catch {
-            // Not the same as a missing group: inserting one now could duplicate or replace the existing history.
-            throw SaveFailure(reason: .fetchFailed)
-        }
-        let record = Record(container: message)
-        let id = record.id
-        context.insert(record)
-        if let group {
-            group.records.append(record)
-        } else {
-            context.insert(RecordGroup(host: host, records: [record]))
-        }
-        // The app erases the history after a withdrawal, so nothing may be added to it from then on.
-        guard isWanted() else {
-            context.rollback()
-            return nil
-        }
-        do {
-            try operations.save(context)
-        } catch {
-            // Otherwise the rejected objects stay pending and fail every later save as well.
-            context.rollback()
-            throw SaveFailure(reason: .saveFailed)
-        }
-        return id
-    }
-
     private struct Retention {
-        /// A limit could not be applied. The new record is already saved, so this is not a lost exchange: it is reported
+        /// A limit could not be applied. The new records are already saved, so this is not a lost exchange: it is reported
         /// separately and retried with the next one.
         var isFailed = false
         /// A limit is still exceeded after deleting as much as one pass may, or it is unknown whether it is, because
@@ -370,17 +347,21 @@ extension RecordStore {
         if await writer.queue.finishesPendingWork(by: lockDeadline) {
             return
         }
-        flagAbandoned(pendingSaves.abandon(includingStarted: false))
+        giveUp(pendingSaves.abandon(includingStarted: false))
         if await writer.queue.finishesPendingWork(by: deadline) {
             return
         }
-        flagAbandoned(pendingSaves.abandon(includingStarted: true))
+        giveUp(pendingSaves.abandon(includingStarted: true))
     }
 
     /// Without consent or after an erasure nothing would have been saved, which is not a loss.
-    private func flagAbandoned(_ saves: [PendingSaves.Save]) {
+    private func giveUp(_ saves: [PendingSaves.Save]) {
         for save in saves where save.isWanted() {
             ProxyRecorder.flagLostExchange(.saveFailed, isCounted: save.isCounted, in: defaults)
+        }
+        // The others are completed when their attempt ends.
+        for save in saves where !save.isStarted {
+            writer.queue.async { [completion = save.completion] in completion(nil) }
         }
     }
 }

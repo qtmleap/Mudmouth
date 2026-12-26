@@ -91,6 +91,39 @@ public final class CaptureFailureEpochTests: XCTestCase {
         }
     }
 
+    /// The highest number has no next one, and a negative one was never written by any version.
+    func testAnImpossibleNumberOfClearsDoesNotKeepTheLogFromBeingCleared() throws {
+        for (count, next) in [(Int.max, 1), (Int.max - 1, Int.max), (-1, 1), (Int.min, 1)] {
+            for (isInMarker, isInLog) in [(true, false), (false, true), (true, true)] {
+                for epoch in [UUID().uuidString, nil] {
+                    let name = "\(count) \(isInMarker) \(isInLog) \(epoch ?? "no epoch")"
+                    let log = try CaptureFailureLog(directory: makeDirectory())
+                    let clear = "\"clearGeneration\":\(count)" + (epoch.map { ",\"clearEpoch\":\"\($0)\"" } ?? "")
+                    if isInMarker {
+                        try Data("{\(clear)}".utf8).write(to: markerURL(of: log))
+                    }
+                    if isInLog {
+                        try Data("{\(clear),\"failures\":[]}".utf8).write(to: log.fileURL)
+                    }
+                    XCTAssertEqual(try log.latestClear(), .init(clearGeneration: max(0, count), clearEpoch: epoch), name)
+                    XCTAssertTrue(try log.append(failure("/erased")), name)
+                    let buffered = try PendingFailure(failure: failure("/buffered"), latestClear: log.latestClear())
+
+                    XCTAssertTrue(try log.clear(), name)
+                    let latest = try log.latestClear()
+                    XCTAssertEqual(latest.clearGeneration, next, name)
+                    XCTAssertNotNil(latest.clearEpoch, name)
+                    XCTAssertNotEqual(latest.clearEpoch, epoch, name)
+                    XCTAssertFalse(try log.append([buffered]), name)
+                    XCTAssertEqual(try log.read(), .init(clearGeneration: next, clearEpoch: latest.clearEpoch), name)
+
+                    XCTAssertTrue(try log.append(failure("/new")), name)
+                    XCTAssertEqual(try log.read().failures.map(\.host), ["/new"], name)
+                }
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private func failure(_ host: String) -> CaptureFailure {

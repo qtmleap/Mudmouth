@@ -17,7 +17,8 @@ public enum HistoryErasureEpoch {
         let epoch: String
     }
 
-    /// The value of the latest erasure, or `nil` when there is no file because the history was never erased.
+    /// The value of the latest erasure, or `nil` when there is no file. That does not mean that the history was never erased,
+    /// because the file may have been lost since, so two `nil` must not be taken for the same epoch.
     /// Throws when the file is damaged or cannot be read, and `SharedStoreLockError.sharedContainerUnavailable` while the App
     /// Group container cannot be found. Needs no lock: the file is only ever replaced as a whole.
     /// - Parameter epochURL: The file to use, by default the one next to the shared store.
@@ -35,6 +36,30 @@ public enum HistoryErasureEpoch {
         return epoch
     }
 
+    /// Like `current(epochURL:)`, but starts the first epoch when there is no file. It identifies what is captured before the
+    /// history is erased for the first time, or after the file was lost.
+    ///
+    /// Needs no lock: an epoch that another thread or process starts meanwhile is never replaced, but returned instead.
+    /// Neither is a file that is damaged or cannot be read, for which this throws like `current(epochURL:)`.
+    /// - Parameter epochURL: The file to use, by default the one next to the shared store.
+    public static func ensureCurrent(epochURL: URL? = nil) throws -> String {
+        let url = try epochURL ?? defaultURL()
+        if let epoch = try current(epochURL: url) {
+            return epoch
+        }
+        let epoch = UUID().uuidString
+        // Written elsewhere first, so that nobody ever reads a part of it.
+        let temporaryURL = url.appendingPathExtension(epoch)
+        defer { unlink(temporaryURL.path) }
+        try write(epoch, to: temporaryURL)
+        if renamex_np(temporaryURL.path, url.path, UInt32(RENAME_EXCL)) == 0 {
+            return epoch
+        }
+        let error = POSIXError(.init(rawValue: errno) ?? .EIO)
+        guard error.code == .EEXIST, let epoch = try current(epochURL: url) else { throw error }
+        return epoch
+    }
+
     /// Starts a new epoch and returns it. Exchanges enqueued before are not saved any more. Also replaces a file that is
     /// damaged or cannot be read.
     ///
@@ -45,16 +70,20 @@ public enum HistoryErasureEpoch {
     public static func advance(epochURL: URL? = nil) throws -> String {
         let url = try epochURL ?? defaultURL()
         let epoch = UUID().uuidString
-        let data = try JSONEncoder().encode(Marker(epoch: epoch))
         // Replacing the file keeps its permissions, and with them the reason why it cannot be read.
         chmod(url.path, 0o600)
-        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        // A new file has the default ones instead.
-        chmod(url.path, 0o600)
+        try write(epoch, to: url)
         return epoch
     }
 
-    /// Next to the shared store. The file is never deleted: without it, an erasure would look like it never happened.
+    private static func write(_ epoch: String, to url: URL) throws {
+        try JSONEncoder().encode(Marker(epoch: epoch))
+            .write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        // A new file has the default permissions.
+        chmod(url.path, 0o600)
+    }
+
+    /// Next to the shared store. The file is never deleted: without it, nothing that is still queued can be saved.
     /// Throws `SharedStoreLockError.sharedContainerUnavailable` while the App Group container cannot be found.
     public static func defaultURL() throws -> URL {
         try url(in: SharedStoreLock.sharedDirectory())

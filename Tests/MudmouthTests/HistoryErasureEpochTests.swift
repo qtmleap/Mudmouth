@@ -35,7 +35,60 @@ public final class HistoryErasureEpochTests: XCTestCase {
         )
     }
 
+    func testTheFirstEpochIsStartedOnceAndNeverReplacesAnother() throws {
+        let directory = try makeDirectory()
+        let epochURL = directory.appendingPathComponent("epoch.json")
+        let epochs = OSAllocatedUnfairLock(initialState: [String]())
+        DispatchQueue.concurrentPerform(iterations: 32) { _ in
+            guard let epoch = try? HistoryErasureEpoch.ensureCurrent(epochURL: epochURL) else { return }
+            epochs.withLock { $0.append(epoch) }
+        }
+        let current = try XCTUnwrap(HistoryErasureEpoch.current(epochURL: epochURL))
+        XCTAssertEqual(epochs.withLock { $0 }, Array(repeating: current, count: 32))
+        XCTAssertEqual(try permissions(of: epochURL), 0o600)
+        let latest = try HistoryErasureEpoch.advance(epochURL: epochURL)
+        XCTAssertEqual(try HistoryErasureEpoch.ensureCurrent(epochURL: epochURL), latest)
+        // Nothing else is left behind.
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["epoch.json"])
+
+        try FileManager.default.removeItem(at: epochURL)
+        XCTAssertFalse(try [current, latest].contains(HistoryErasureEpoch.ensureCurrent(epochURL: epochURL)))
+
+        let damaged = Data("damaged".utf8)
+        try damaged.write(to: epochURL)
+        XCTAssertThrowsError(try HistoryErasureEpoch.ensureCurrent(epochURL: epochURL))
+        XCTAssertEqual(try Data(contentsOf: epochURL), damaged)
+        XCTAssertThrowsError(try HistoryErasureEpoch.ensureCurrent(epochURL: directory.appendingPathComponent("missing/epoch.json")))
+    }
+
     // MARK: - Queued exchanges
+
+    /// Without the file, the history looks like it was never erased, which is what the exchange was captured in.
+    func testAnExchangeQueuedBeforeTheFirstErasureIsNotSavedWhenTheFileIsLost() throws {
+        for isReplaced in [false, true] {
+            let rig = try makeRig()
+            let queued = try SharedStoreLock.withLock(lockURL: rig.lockURL) {
+                let queued = enqueue(message("/erased"), in: rig.store)
+                try HistoryErasureEpoch.advance(epochURL: rig.epochURL)
+                try FileManager.default.removeItem(at: rig.epochURL)
+                if isReplaced {
+                    // By the next exchange, for example.
+                    _ = try HistoryErasureEpoch.ensureCurrent(epochURL: rig.epochURL)
+                }
+                return queued
+            }
+            XCTAssertNil(queued.wait())
+            XCTAssertEqual(try rig.paths(), [])
+            XCTAssertFalse(rig.store.hasPendingChanges)
+            // Whether it was erased is unknown only as long as there is no epoch to compare with.
+            XCTAssertEqual(ProxyRecorder.droppedExchangeSummary(in: rig.defaults).count, isReplaced ? 0 : 1)
+            XCTAssertEqual(ProxyRecorder.lastRecordingError(in: rig.defaults), isReplaced ? nil : "save_failed")
+
+            XCTAssertNotNil(rig.store.saveAndWait(message("/new")))
+            XCTAssertEqual(try rig.paths(), ["/new"])
+            XCTAssertNil(ProxyRecorder.lastRecordingError(in: rig.defaults))
+        }
+    }
 
     func testAnExchangeQueuedBeforeAnErasureIsNotSavedAfterIt() throws {
         // Once while the first save waits for the lock, and once before the queue even looked at it.

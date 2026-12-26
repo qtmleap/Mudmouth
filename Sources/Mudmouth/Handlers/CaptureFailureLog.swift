@@ -30,6 +30,11 @@ struct CaptureFailureLog: Sendable {
         var clearGeneration = 0
         /// A random value that no other clear has. `nil` when there was none yet, or only ones of earlier versions.
         var clearEpoch: String?
+
+        /// The next clear. The count starts over instead of overflowing: only the epoch has to be new.
+        fileprivate static func after(_ clearGeneration: Int) -> Self {
+            .init(clearGeneration: clearGeneration >= .max ? 1 : clearGeneration + 1, clearEpoch: UUID().uuidString)
+        }
     }
 
     static let maxFailures = 50
@@ -178,9 +183,7 @@ struct CaptureFailureLog: Sendable {
             // Replacing the marker would keep its permissions. Not deleted, so there is no moment without one.
             chmod(files.markerURL.path, 0o600)
             let marked = (try? readMarker(in: files))?.clearGeneration ?? 0
-            let marker = ClearMarker(
-                clearGeneration: max(marked, contents?.clearGeneration ?? 0) + 1, clearEpoch: UUID().uuidString,
-            )
+            let marker = ClearMarker.after(max(marked, contents?.clearGeneration ?? 0))
             // Written first, so failures that survive an interrupted clear are not read any more.
             try write(marker, to: files.markerURL)
             if contents == nil {
@@ -198,11 +201,20 @@ struct CaptureFailureLog: Sendable {
     }
 }
 
+extension CaptureFailureLog.ClearMarker {
+    /// A count that cannot be right is read as none, by both files alike.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        clearGeneration = try max(0, container.decode(Int.self, forKey: .clearGeneration))
+        clearEpoch = try container.decodeIfPresent(String.self, forKey: .clearEpoch)
+    }
+}
+
 extension CaptureFailureLog.Contents {
     /// An empty object holds no failures. Anything that is present must be intact.
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        clearGeneration = try container.decodeIfPresent(Int.self, forKey: .clearGeneration) ?? 0
+        clearGeneration = try max(0, container.decodeIfPresent(Int.self, forKey: .clearGeneration) ?? 0)
         clearEpoch = try container.decodeIfPresent(String.self, forKey: .clearEpoch)
         failures = try container.decodeIfPresent([CaptureFailure].self, forKey: .failures) ?? []
     }
