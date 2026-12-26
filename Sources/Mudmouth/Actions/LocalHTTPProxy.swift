@@ -190,7 +190,13 @@ final class LocalHTTPProxy: @unchecked Sendable {
         let closing = channels.map { channel in
             channel.eventLoop.submit {
                 channel.pipeline.fireUserInboundEventTriggered(HTTPHookAbort())
-                channel.close(promise: nil)
+                // Close below TLS: a suspended client never answers the close_notify, which NIOSSL awaits for 5 seconds.
+                // The listener has no TLS handler.
+                if let tls = try? channel.pipeline.syncOperations.context(handlerType: NIOSSLServerHandler.self) {
+                    tls.close(promise: nil)
+                } else {
+                    channel.close(promise: nil)
+                }
             }.flatMap { channel.closeFuture }
         }
         for result in closing {
