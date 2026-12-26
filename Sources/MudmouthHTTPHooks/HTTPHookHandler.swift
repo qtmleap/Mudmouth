@@ -24,18 +24,21 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
     /// - Parameters:
     ///   - authority: the authenticated CONNECT authority; never the Host header.
     ///   - processor: `nil` streams ordinary HTTP without hook processing.
+    ///   - leaveTracker: takes over `response.onLeave` callbacks that are still running when the connection closes.
     public init(
         authority: HTTPHookAuthority,
         processor: (any HTTPPluginProcessing)?,
         observer: (any HTTPExchangeObserving)? = nil,
         isConsentGranted: @escaping @Sendable () -> Bool = { true },
         configuration: HTTPHookConfiguration,
+        leaveTracker: LeaveTaskTracker = .shared,
     ) {
         self.authority = authority
         self.processor = processor
         self.observer = observer
         self.isConsentGranted = isConsentGranted
         self.configuration = configuration
+        self.leaveTracker = leaveTracker
     }
 
     // MARK: Lifecycle
@@ -67,7 +70,7 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
 
     public func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         if event is HTTPHookAbort {
-            closeConnection(context)
+            closeConnection(context, aborting: true)
             return
         }
         guard !refusingRequest else { return }
@@ -150,6 +153,7 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
     let observer: (any HTTPExchangeObserving)?
     private let isConsentGranted: @Sendable () -> Bool
     let configuration: HTTPHookConfiguration
+    let leaveTracker: LeaveTaskTracker
     private var limits: HTTPHookLimits {
         configuration.limits
     }
@@ -190,9 +194,8 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
     private var pendingWrites: [UInt64: PendingWriteBodies] = [:]
     private var nextWriteID: UInt64 = 0
 
-    private var leaveTasks: [UInt64: Task<Void, Never>] = [:]
+    private var leaves: [UInt64: Leave] = [:]
     private var nextLeaveID: UInt64 = 0
-    private var leaveBodies: [UInt64: (requestID: UUID, requestBytes: Int, responseBytes: Int)] = [:]
     private static var maxLeaves: Int {
         4
     }
@@ -201,7 +204,7 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
         (collectedRequest?.bytes ?? 0) + (pendingRequest?.collected.bytes ?? 0)
             + (collectedResponse?.bytes ?? 0) + (pendingResponse?.collected.bytes ?? 0)
             + inboundQueueBytes + outboundQueueBytes + retainedBytes
-            + Self.retainedCallbackBytes(leaves: leaveBodies, writes: pendingWrites, exchanges: exchanges)
+            + Self.retainedCallbackBytes(leaves: leaves, writes: pendingWrites, exchanges: exchanges)
     }
 }
 
@@ -209,7 +212,13 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
 
 @available(macOS 14, iOS 17, *)
 private extension HTTPHookHandler {
-    func teardown() {
+    /// - Parameter aborting: Also cancels `response.onLeave` callbacks, including those of connections that closed before.
+    func teardown(aborting: Bool = false) {
+        // Withdrawn consent may only be noticed because another handler closed the connection.
+        let aborting = aborting || !isConsentGranted()
+        if aborting {
+            leaveTracker.cancelAll()
+        }
         guard !closed else { return }
         closed = true
         requestPhase.invalidate()
@@ -227,9 +236,8 @@ private extension HTTPHookHandler {
         outboundQueue.removeAll()
         deferredClose.forEach { $0.promise?.fail(ChannelError.ioOnClosedChannel) }
         deferredClose.removeAll()
-        leaveTasks.values.forEach { $0.cancel() }
-        leaveTasks.removeAll()
-        leaveBodies.removeAll()
+        endLeaves(leaves.sorted { $0.key < $1.key }.map(\.value), isAborted: aborting)
+        leaves.removeAll()
         pendingWrites.removeAll()
         lastResponseEnd = nil
         responseEndsPending = 0
@@ -243,8 +251,8 @@ private extension HTTPHookHandler {
     }
 
     /// Revocation, write failure or a lost peer: drop everything buffered and close. Never forwards, never retries.
-    func closeConnection(_ context: ChannelHandlerContext) {
-        teardown()
+    func closeConnection(_ context: ChannelHandlerContext, aborting: Bool = false) {
+        teardown(aborting: aborting)
         context.close(promise: nil)
     }
 
@@ -552,7 +560,7 @@ private extension HTTPHookHandler {
         requestAuthorizationRecheck = false
         pendingRequest = nil
         guard isConsentGranted(), outcome.authorized, context.channel.isActive else {
-            closeConnection(context)
+            closeConnection(context, aborting: !outcome.authorized)
             return
         }
         forwardCollectedRequest(pending.collected, original: pending.original, outcome: outcome, context: context)
@@ -869,7 +877,7 @@ private extension HTTPHookHandler {
         responseAuthorizationRecheck = false
         pendingResponse = nil
         guard isConsentGranted(), outcome.authorized, context.channel.isActive else {
-            closeConnection(context)
+            closeConnection(context, aborting: !outcome.authorized)
             return
         }
         forwardCollectedResponse(pending.collected, original: pending.original, outcome: outcome, context: context)
@@ -955,43 +963,35 @@ private extension HTTPHookHandler {
     func startLeave(_ phase: HTTPPluginPhase, request: HTTPPluginRequest, response: HTTPPluginResponse?, context: ChannelHandlerContext) {
         // Bounded: a slow callback cannot accumulate tasks (and the bodies they retain); excess leaves are dropped.
         guard let processor, !closed else { return }
-        guard leaveTasks.count < Self.maxLeaves else {
+        guard leaves.count < Self.maxLeaves else {
             report(.rejectedBusy, for: request)
             return
         }
         let id = nextLeaveID
         nextLeaveID &+= 1
-        leaveBodies[id] = (request.id, request.body.count, response?.body.count ?? 0)
+        leaves[id] = Leave(phase: phase, request: request, responseBytes: response?.body.count ?? 0)
         guard bufferedTotal <= limits.bufferedBytes else {
-            leaveBodies[id] = nil
+            leaves[id] = nil
             report(.rejectedBusy, for: request)
             return
         }
         let loop = context.eventLoop
         let handler = NIOLoopBound(self, eventLoop: loop)
         let boundContext = NIOLoopBound(context, eventLoop: loop)
-        leaveTasks[id] = Task {
-            if await processor.isAuthorized() {
-                do {
-                    _ = try await processor.process(phase, request: request, response: response)
-                } catch {
-                    loop.execute {
-                        if !handler.value.closed {
-                            handler.value.report(.failed, for: request)
-                        }
-                    }
-                }
-            } else {
-                loop.execute {
-                    if !handler.value.closed {
-                        handler.value.closeConnection(boundContext.value)
-                    }
-                }
-            }
-            loop.execute {
-                handler.value.leaveTasks[id] = nil
-                handler.value.leaveBodies[id] = nil
-            }
+        leaves[id]?.task = Task {
+            let result = await Self.runLeave(phase, on: processor, request: request, response: response)
+            loop.execute { handler.value.leaveFinished(id, result, request: request, context: boundContext.value) }
+        }
+    }
+
+    /// The connection may have closed meanwhile.
+    func leaveFinished(_ id: UInt64, _ result: LeaveResult, request: HTTPPluginRequest, context: ChannelHandlerContext) {
+        leaves[id] = nil
+        switch result {
+            case .completed, .cancelled: break
+            case .failed: report(.failed, for: request)
+            case .revoked where closed: leaveTracker.cancelAll()
+            case .revoked: closeConnection(context, aborting: true)
         }
     }
 }

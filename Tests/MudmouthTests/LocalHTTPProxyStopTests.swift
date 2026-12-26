@@ -7,10 +7,12 @@
 
 import Foundation
 @testable import Mudmouth
+import MudmouthHTTPHooks
 import NIOCore
 import NIOHTTP1
 import NIOPosix
 import NIOSSL
+import os
 import XCTest
 
 /// Uses a real connection, because only an established TLS session makes the proxy wait for its client.
@@ -60,6 +62,91 @@ public final class LocalHTTPProxyStopTests: XCTestCase {
         try await client.closeFuture.get()
         try await server.close().get()
     }
+
+    /// The callback survives its connection, whose channels are gone by the time of the stop.
+    func testStopCancelsAResponseLeaveThatOutlivedItsConnection() async throws {
+        let identity = try TLSHandshakeFailureTests.Identity()
+        let server = try await ServerBootstrap(group: group)
+            .childChannelInitializer { channel in
+                channel.eventLoop.makeCompletedFuture {
+                    try channel.pipeline.syncOperations.addHandlers([
+                        NIOSSLServerHandler(context: identity.serverContext),
+                        ClosingResponder(),
+                    ])
+                }
+            }
+            .bind(host: "127.0.0.1", port: 0).get()
+        let address = try XCTUnwrap(server.localAddress)
+        let processor = SlowLeaveProcessor()
+        let proxy = LocalHTTPProxy(group: group) { true }
+        let listener = try await proxy.start(
+            port: 0, allowedHosts: ["example.com"], serverContext: identity.serverContext, processor: processor,
+            upstream: .init(address: { _, _ in address }, tlsConfiguration: identity.trustingConfiguration),
+        )
+        let context = try NIOSSLContext(configuration: identity.trustingConfiguration)
+        let reply = group.next().makePromise(of: String.self)
+        let client = try await ClientBootstrap(group: group)
+            .channelInitializer { channel in
+                channel.eventLoop.makeCompletedFuture {
+                    try channel.pipeline.syncOperations.addHandler(SuspendingClient(context: context, reply: reply, isSuspending: false))
+                }
+            }
+            .connect(to: XCTUnwrap(listener.localAddress)).get()
+        let deadline = client.eventLoop.scheduleTask(in: .seconds(5)) { client.close(promise: nil) }
+        let text = try await reply.futureResult.get()
+        XCTAssertTrue(text.hasPrefix("HTTP/1.1 200"), text)
+        try await client.closeFuture.get()
+        deadline.cancel()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(processor.events.withLock { $0 }, ["started"], "the close must not cancel it")
+
+        await proxy.stop()
+        for _ in 0 ..< 200 where processor.events.withLock({ $0.count }) < 2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(processor.events.withLock { $0 }, ["started", "cancelled"])
+        try await server.close().get()
+    }
+}
+
+/// Its `response.onLeave` only returns once it is cancelled.
+private final class SlowLeaveProcessor: HTTPPluginProcessing {
+    let events = OSAllocatedUnfairLock(initialState: [String]())
+
+    func matches(_: HTTPPluginRequest) -> Bool {
+        true
+    }
+
+    func isAuthorized() async -> Bool {
+        true
+    }
+
+    func process(_ phase: HTTPPluginPhase, request _: HTTPPluginRequest, response _: HTTPPluginResponse?) async throws -> Data? {
+        guard phase == .responseLeave else { return nil }
+        events.withLock { $0.append("started") }
+        do {
+            try await Task.sleep(for: .seconds(30))
+        } catch {
+            events.withLock { $0.append("cancelled") }
+        }
+        return nil
+    }
+}
+
+/// Answers with JSON, then closes the connection as announced.
+private final class ClosingResponder: ChannelInboundHandler {
+    typealias InboundIn = ByteBuffer
+    typealias OutboundOut = ByteBuffer
+
+    func channelRead(context: ChannelHandlerContext, data _: NIOAny) {
+        let text = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+        let channel = context.channel
+        context.writeAndFlush(wrapOutboundOut(ByteBuffer(string: text))).whenComplete { _ in channel.close(promise: nil) }
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error _: Error) {
+        context.close(promise: nil)
+    }
 }
 
 /// Answers every request, but leaves the connection open.
@@ -83,9 +170,11 @@ private final class SuspendingClient: ChannelInboundHandler {
 
     private let context: NIOSSLContext
     private let reply: EventLoopPromise<String>
+    private let isSuspending: Bool
     private var isEstablished = false
 
-    init(context: NIOSSLContext, reply: EventLoopPromise<String>) {
+    init(context: NIOSSLContext, reply: EventLoopPromise<String>, isSuspending: Bool = true) {
+        self.isSuspending = isSuspending
         self.context = context
         self.reply = reply
     }
@@ -99,7 +188,9 @@ private final class SuspendingClient: ChannelInboundHandler {
         do {
             if isEstablished {
                 // In front of TLS, which would answer the close_notify on its own.
-                try pipeline.addHandler(DiscardHandler(), position: .first)
+                if isSuspending {
+                    try pipeline.addHandler(DiscardHandler(), position: .first)
+                }
                 reply.succeed(String(buffer: unwrapInboundIn(data)))
             } else {
                 isEstablished = true

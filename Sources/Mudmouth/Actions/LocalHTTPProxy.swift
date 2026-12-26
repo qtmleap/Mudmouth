@@ -29,15 +29,18 @@ final class LocalProxyChannels: @unchecked Sendable {
     struct Run {
         var channels: [Channel] = []
         var stores: RecordStoreProvider?
+        var leaves: LeaveTaskTracker?
     }
 
     /// - Parameter stores: Where the exchanges of this run are kept, returned by `end(generation:)`.
-    func begin(stores: RecordStoreProvider? = nil) -> Int? {
+    /// - Parameter leaves: The callbacks of this run that outlive their connection, returned likewise.
+    func begin(stores: RecordStoreProvider? = nil, leaves: LeaveTaskTracker? = nil) -> Int? {
         lock.withLock {
             guard !running else { return nil }
             running = true
             generation += 1
             self.stores = stores
+            self.leaves = leaves
             return generation
         }
     }
@@ -71,8 +74,9 @@ final class LocalProxyChannels: @unchecked Sendable {
             defer {
                 channels.removeAll()
                 stores = nil
+                leaves = nil
             }
-            return .init(channels: Array(channels.values), stores: stores)
+            return .init(channels: Array(channels.values), stores: stores, leaves: leaves)
         }
     }
 
@@ -84,6 +88,7 @@ final class LocalProxyChannels: @unchecked Sendable {
     private var running = false
     private var channels: [ObjectIdentifier: Channel] = [:]
     private var stores: RecordStoreProvider?
+    private var leaves: LeaveTaskTracker?
 
     private func remove(_ channel: Channel) {
         lock.withLock { _ = channels.removeValue(forKey: ObjectIdentifier(channel)) }
@@ -113,13 +118,16 @@ final class CaptureConsentHandler: ChannelInboundHandler {
 final class LocalHTTPProxy: @unchecked Sendable {
     // MARK: Lifecycle
 
-    /// - Parameter didRequestClose: Runs while a stop waits for its connections to close, so tests can hold it there.
+    /// - Parameter closeTimeout: How many seconds a stop waits for its connections to close.
+    /// - Parameter didRequestClose: Runs before a stop waits for its connections to close, so tests can hold it there.
     init(
         group: EventLoopGroup,
         isConsentGranted: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
+        closeTimeout: TimeInterval = 2,
         didRequestClose: @escaping @Sendable () async -> Void = {},
     ) {
         self.group = group
+        self.closeTimeout = closeTimeout
         self.didRequestClose = didRequestClose
         self.isConsentGranted = isConsentGranted
         channels = LocalProxyChannels(isConsentGranted: isConsentGranted)
@@ -141,7 +149,8 @@ final class LocalHTTPProxy: @unchecked Sendable {
         hooks: HTTPHookConfiguration = .init(),
     ) async throws -> Channel {
         guard isConsentGranted() else { throw CaptureAuthorization.Failure.consentRequired }
-        guard let generation = channels.begin(stores: stores) else { throw LocalProxyChannels.Failure.alreadyRunning }
+        let leaves = LeaveTaskTracker()
+        guard let generation = channels.begin(stores: stores, leaves: leaves) else { throw LocalProxyChannels.Failure.alreadyRunning }
         let channels = channels
         let isConsentGranted = isConsentGranted
         // Only ever invoked on the child's event loop, one call per accepted connection.
@@ -178,6 +187,7 @@ final class LocalHTTPProxy: @unchecked Sendable {
                             observer: observer,
                             isConsentGranted: isConsentGranted,
                             configuration: hooks,
+                            leaveTracker: leaves,
                         ))
                     }
                 }
@@ -193,20 +203,21 @@ final class LocalHTTPProxy: @unchecked Sendable {
             }
             return listener
         } catch {
-            await abort(channels.stop(generation: generation))
+            await abort(channels.end(generation: generation))
             throw error
         }
     }
 
     /// Closes the listener and every accepted connection (which also closes paired upstreams), then drains the stores of the
     /// same run. A run that begins meanwhile is not affected. Also waits for a run that another call is still ending.
+    /// A connection that does not close within `closeTimeout` is left behind, so that the stores are always drained.
     func stop() async {
         let task = ending.withLock { ending in
             // Before anything is awaited: from here on, the channels and stores of the next run may be registered.
             let run = channels.end()
             let previous = ending
             let task = Task {
-                await abort(run.channels, didRequestClose: didRequestClose)
+                await abort(run, didRequestClose: didRequestClose)
                 await run.stores?.drain()
                 await previous?.value
             }
@@ -218,11 +229,13 @@ final class LocalHTTPProxy: @unchecked Sendable {
 
     // MARK: Private
 
-    private func abort(_ channels: [Channel], didRequestClose: () async -> Void = {}) async {
+    private func abort(_ run: LocalProxyChannels.Run, didRequestClose: () async -> Void = {}) async {
+        // The connections of these callbacks have closed, so no channel can tell them.
+        run.leaves?.invalidate()
         // Administrative shutdown must not wait for graceful response draining.
         // Queue every abort before awaiting any one channel, including listeners
         // and children whose HTTP pipeline has not finished initialization yet.
-        let closing = channels.map { channel in
+        let closing = run.channels.map { channel in
             channel.eventLoop.submit {
                 channel.pipeline.fireUserInboundEventTriggered(HTTPHookAbort())
                 // Close below TLS: a suspended client never answers the close_notify, which NIOSSL awaits for 5 seconds.
@@ -235,13 +248,37 @@ final class LocalHTTPProxy: @unchecked Sendable {
             }.flatMap { channel.closeFuture }
         }
         await didRequestClose()
-        for result in closing {
-            try? await result.get()
+        await wait(for: closing)
+    }
+
+    /// Returns once all are complete, or after `closeTimeout`. The timer must not depend on the event loop, which may be what
+    /// hangs. A task group would not do either: `get()` ignores cancellation, so the group would still wait for it.
+    private func wait(for closing: [EventLoopFuture<Void>]) async {
+        await withCheckedContinuation { continuation in
+            let waiting = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: continuation)
+            let resume: @Sendable () -> Void = {
+                waiting.withLock { waiting in
+                    defer { waiting = nil }
+                    return waiting
+                }?.resume()
+            }
+            let timer = Task {
+                try? await Task.sleep(for: .seconds(closeTimeout))
+                resume()
+            }
+            Task {
+                for result in closing {
+                    try? await result.get()
+                }
+                timer.cancel()
+                resume()
+            }
         }
     }
 
     private let group: EventLoopGroup
     private let isConsentGranted: @Sendable () -> Bool
+    private let closeTimeout: TimeInterval
     private let didRequestClose: @Sendable () async -> Void
     private let channels: LocalProxyChannels
     /// The latest stop, which may still be closing or draining its run.

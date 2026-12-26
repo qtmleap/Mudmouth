@@ -62,6 +62,10 @@ final class Counter: @unchecked Sendable {
     func increment() {
         lock.withLock { value += 1 }
     }
+
+    func reset() {
+        lock.withLock { value = 0 }
+    }
 }
 
 // MARK: - Wire view of HTTP parts
@@ -416,6 +420,7 @@ final class Rig {
         limits: HTTPHookLimits = .init(),
         onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)? = nil,
         observer: (any HTTPExchangeObserving)? = nil,
+        leaveTracker: LeaveTaskTracker = .shared,
         configure: (FakeProcessor) -> Void = { _ in },
     ) async throws -> Rig {
         let loop = NIOAsyncTestingEventLoop()
@@ -447,6 +452,7 @@ final class Rig {
             observer: observer ?? RecordingObserver(recorder: recorder),
             isConsentGranted: { consent.get },
             configuration: HTTPHookConfiguration(limits: limits, onDiagnostic: onDiagnostic),
+            leaveTracker: leaveTracker,
         )
         let (localGlue, remoteGlue) = GlueHandler.matchedPair()
         try await downstream.pipeline.addHandlers([
@@ -619,12 +625,13 @@ extension Rig {
         limits: HTTPHookLimits = .init(),
         onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)? = nil,
         observer: (any HTTPExchangeObserving)? = nil,
+        leaveTracker: LeaveTaskTracker = .shared,
         configure: (FakeProcessor) -> Void = { _ in },
         _ body: (Rig) async throws -> Void,
     ) async throws {
         let rig = try await make(
             installProcessor: installProcessor, authority: authority, limits: limits, onDiagnostic: onDiagnostic,
-            observer: observer, configure: configure,
+            observer: observer, leaveTracker: leaveTracker, configure: configure,
         )
         do {
             try await body(rig)

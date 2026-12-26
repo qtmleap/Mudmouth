@@ -134,7 +134,7 @@ extension HTTPHookHandler {
 
     /// Shared request storage is counted once across live exchanges, pending writes and leave tasks.
     static func retainedCallbackBytes(
-        leaves: [UInt64: (requestID: UUID, requestBytes: Int, responseBytes: Int)],
+        leaves: [UInt64: Leave],
         writes: [UInt64: PendingWriteBodies], exchanges: [Exchange],
     ) -> Int {
         var requests = Set<UUID>()
@@ -147,8 +147,8 @@ extension HTTPHookHandler {
                 bytes += requestBytes
             }
         }
-        for body in leaves.values {
-            count(body.requestID, body.requestBytes, body.responseBytes)
+        for leave in leaves.values {
+            count(leave.request.id, leave.request.body.count, leave.responseBytes)
         }
         for body in writes.values {
             count(body.request.id, body.request.body.count, body.response?.body.count ?? 0)

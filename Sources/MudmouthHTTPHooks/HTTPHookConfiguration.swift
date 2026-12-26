@@ -116,7 +116,8 @@ public struct HTTPHookDiagnostic: Sendable, Codable, Equatable {
         case skippedCompressed
         case skippedBodyTooLarge
         case skippedNonJSON
-        /// The connection had no capacity left (pipelining, queue, buffer or concurrent callback limit).
+        /// The connection had no capacity left (pipelining, queue, buffer or concurrent callback limit), or it closed while
+        /// too many `response.onLeave` callbacks of closed connections were still running in the process.
         case rejectedBusy
     }
 

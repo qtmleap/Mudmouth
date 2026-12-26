@@ -67,6 +67,8 @@ public struct HTTPHookUpstreamFlush {
 
 /// Administrative shutdown or revocation: discard buffered work and close without waiting for writes.
 /// Fire inbound on the client-facing channel; ordinary upstream closes still drain successful responses.
+/// Also cancels every `response.onLeave` callback, including those that outlived another connection with the same
+/// `LeaveTaskTracker`. An ordinary close lets them finish.
 public struct HTTPHookAbort: Sendable {
     public init() {}
 }

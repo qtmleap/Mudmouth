@@ -7,6 +7,8 @@
 
 import Foundation
 @testable import Mudmouth
+import MudmouthHTTPHooks
+import NIOCore
 import NIOHTTP1
 import NIOPosix
 import os
@@ -218,6 +220,72 @@ public final class ShutdownDrainTests: XCTestCase {
         await first.value
     }
 
+    // MARK: - Connections that do not close
+
+    func testAStopGivesUpOnAChannelThatNeverClosesAndStillDrains() async throws {
+        let rig = try makeRig()
+        let proxy = LocalHTTPProxy(group: MultiThreadedEventLoopGroup.singleton, isConsentGranted: { true }, closeTimeout: 0.3)
+        let context = try TLSHandshakeFailureTests.Identity().serverContext
+        let listener = try await proxy.start(port: 0, allowedHosts: [host], serverContext: context, stores: rig.stores)
+        try await listener.pipeline.addHandler(CloseIgnoringHandler(), name: "wedge").get()
+        exchange("/captured", with: rig.makeRecorder())
+
+        try await assertStopGivesUp(proxy)
+        XCTAssertTrue(listener.isActive, "the close future must still be pending")
+        XCTAssertEqual(try rig.paths(), ["/captured"])
+        exchange("/late", with: rig.makeRecorder())
+        try await wait { rig.stores.budget.pendingExchanges == 0 }
+        XCTAssertEqual(try rig.paths(), ["/captured"], "the stores were drained")
+
+        try await listener.pipeline.removeHandler(name: "wedge").get()
+        try await listener.close().get()
+    }
+
+    /// Not even the timeout may depend on the event loop.
+    func testAStopGivesUpOnAnEventLoopThatHangs() async throws {
+        let rig = try makeRig()
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        let (isHanging, mayContinue) = (TestFlag(false), DispatchSemaphore(value: 0))
+        let proxy = LocalHTTPProxy(group: group, isConsentGranted: { true }, closeTimeout: 0.3)
+        let context = try TLSHandshakeFailureTests.Identity().serverContext
+        // Called on the event loop of the accepted connection.
+        let hang: @Sendable (HTTPHookAuthority) -> (any HTTPExchangeObserving)? = { _ in
+            isHanging.isOn = true
+            mayContinue.wait()
+            return nil
+        }
+        let listener = try await proxy.start(
+            port: 0, allowedHosts: [host], serverContext: context, stores: rig.stores, observerFactory: hang,
+        )
+        let client = try await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            .connect(to: XCTUnwrap(listener.localAddress)).get()
+        try await wait { isHanging.isOn }
+        exchange("/captured", with: rig.makeRecorder())
+
+        try await assertStopGivesUp(proxy)
+        XCTAssertEqual(try rig.paths(), ["/captured"])
+
+        // What was given up still closes once that is possible.
+        mayContinue.signal()
+        try await listener.closeFuture.get()
+        try await client.closeFuture.get()
+        try await group.shutdownGracefully()
+    }
+
+    /// Fails instead of hanging when the stop never returns.
+    private func assertStopGivesUp(_ proxy: LocalHTTPProxy) async throws {
+        let isStopped = TestFlag(false)
+        let start = ContinuousClock.now
+        Task {
+            await proxy.stop()
+            isStopped.isOn = true
+        }
+        try await wait { isStopped.isOn }
+        let elapsed = start.duration(to: .now)
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(300))
+        XCTAssertLessThan(elapsed, .seconds(2))
+    }
+
     // MARK: - Helpers
 
     private struct Rig {
@@ -295,4 +363,11 @@ public final class ShutdownDrainTests: XCTestCase {
             response: .init(head: .init(version: .http1_1, status: .ok)),
         )
     }
+}
+
+/// The channel never closes, so its close future stays pending.
+private final class CloseIgnoringHandler: ChannelOutboundHandler, RemovableChannelHandler, Sendable {
+    typealias OutboundIn = NIOAny
+
+    func close(context _: ChannelHandlerContext, mode _: CloseMode, promise _: EventLoopPromise<Void>?) {}
 }

@@ -48,8 +48,9 @@ public enum MITM {
         )
     }
 
-    /// Closes every connection, then waits up to 2 seconds until what was captured is written: the process may be
-    /// suspended or end right afterwards. Exchanges that could not be saved by then are counted as dropped.
+    /// Closes every connection and waits for that up to 2 seconds. Then waits up to 2 more seconds until what was captured is
+    /// written: the process may be suspended or end right afterwards. Exchanges that could not be saved by then are counted
+    /// as dropped.
     /// Only ends the run that is active when this is called. One that is started meanwhile keeps running and recording.
     public static func stopTunnel() async {
         await proxy.stop()
