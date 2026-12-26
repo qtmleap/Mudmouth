@@ -217,9 +217,10 @@ public final class SharedStoreLockTests: XCTestCase {
     func testTwoContainersSaveAndDeleteConcurrently() async throws {
         // Every save prunes the oldest records, which are the ones being deleted by the other container.
         let stores = try makeStores(maxTotalBytes: 20_000)
-        let (app, lockURL) = (stores.app, stores.lockURL)
+        let (url, lockURL) = (stores.url, stores.lockURL)
         let isSaving = OSAllocatedUnfairLock(initialState: true)
         let deleter = Task.detached {
+            let app = try ModelContainer.open(at: url)
             var deleted = 0
             while isSaving.withLock({ $0 }) {
                 deleted += try Self.deleteOldest(2, in: app, lockURL: lockURL)
