@@ -251,10 +251,12 @@ struct CaptureFailureLog: Sendable {
     /// Returns whether there was anything to erase, which includes a log that is damaged or cannot be read. Failures from
     /// before are not added any more either way, even when both files were damaged. Also replaces a marker file that is
     /// damaged or cannot be read. Throws `SharedStoreLockError.lockTimeout` without erasing anything when the lock stays
-    /// taken.
-    func clear(timeout: TimeInterval = lockTimeout) throws -> Bool {
+    /// taken, and `SharedStoreLockError.cancelled` once `shouldCancel` returns `true`. That is asked while waiting for the
+    /// lock and once more before the first change, but not any more after that.
+    func clear(timeout: TimeInterval = lockTimeout, shouldCancel: (() -> Bool)? = nil) throws -> Bool {
         let files = try findFiles()
-        return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: timeout) {
+        return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: timeout, shouldCancel: shouldCancel) {
+            guard shouldCancel?() != true else { throw SharedStoreLockError.cancelled }
             let contents = try? decode(files.fileURL)
             // Replacing the marker would keep its permissions. Not deleted, so there is no moment without one.
             chmod(files.markerURL.path, 0o600)

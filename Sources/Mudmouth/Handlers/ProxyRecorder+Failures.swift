@@ -25,8 +25,11 @@ public extension ProxyRecorder {
     /// Erases the failures for the app and the packet tunnel. Throws when they may still be there, which includes
     /// `SharedStoreLockError.sharedContainerUnavailable`, and `SharedStoreLockError.lockTimeout` when the other process
     /// did not release the lock within 5 seconds. The calling thread is blocked meanwhile.
-    static func clearRecentFailures() throws {
-        try clearRecentFailures(in: .shared, defaults: CaptureAuthorization.defaults)
+    /// - Parameter shouldCancel: Asked on the calling thread about every 10 milliseconds while it waits, and once more right
+    ///   before the first change. Once it returns `true`, `SharedStoreLockError.cancelled` is thrown without erasing
+    ///   anything. It is not asked any more after that, so that the failures are never erased only in part.
+    static func clearRecentFailures(shouldCancel: (() -> Bool)? = nil) throws {
+        try clearRecentFailures(in: .shared, defaults: CaptureAuthorization.defaults, shouldCancel: shouldCancel)
     }
 }
 
@@ -106,12 +109,15 @@ extension ProxyRecorder {
         }
     }
 
+    /// The failures of earlier versions go last, so that nothing is erased when the log could not be cleared.
     static func clearRecentFailures(
         in log: CaptureFailureLog, defaults: UserDefaults, timeout: TimeInterval = CaptureFailureLog.lockTimeout,
+        shouldCancel: (() -> Bool)? = nil,
     ) throws {
+        let isLogErased = try log.clear(timeout: timeout, shouldCancel: shouldCancel)
         let isLegacyErased = defaults.object(forKey: legacyFailuresKey) != nil
         defaults.removeObject(forKey: legacyFailuresKey)
-        if try log.clear(timeout: timeout) || isLegacyErased {
+        if isLogErased || isLegacyErased {
             HistoryChangeNotifier.shared.historyDidChange()
         }
     }

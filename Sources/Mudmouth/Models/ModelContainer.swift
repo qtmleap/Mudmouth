@@ -41,8 +41,10 @@ final class SharedContainerCache: @unchecked Sendable {
     }
 
     /// Forgets the container before `remove` deletes its files, so the next open starts from the new store.
-    func reset(removing remove: () throws -> Void) rethrows {
+    /// `prepare` runs once nobody is opening the container any more, which can take long. The container stays when it throws.
+    func reset(preparing prepare: () throws -> Void, removing remove: () throws -> Void) rethrows {
         try lock.withLock {
+            try prepare()
             container = nil
             try remove()
         }
@@ -87,8 +89,11 @@ public extension ModelContainer {
     ///
     /// Must not be called while holding the `SharedStoreLock` of the store. Blocks the calling thread for up to 5 seconds
     /// while someone else holds it, then throws `SharedStoreLockError.lockTimeout` without deleting anything.
-    static func resetSharedStore() throws {
-        try resetSharedStore(in: sharedCache, directory: sharedDirectory())
+    /// - Parameter shouldCancel: Asked on the calling thread about every 10 milliseconds while it waits, and once more right
+    ///   before the first change. Once it returns `true`, `SharedStoreLockError.cancelled` is thrown without deleting
+    ///   anything. It is not asked any more after that, so that the history is never erased only in part.
+    static func resetSharedStore(shouldCancel: (() -> Bool)? = nil) throws {
+        try resetSharedStore(in: sharedCache, directory: sharedDirectory(), shouldCancel: shouldCancel)
     }
 }
 
@@ -111,11 +116,18 @@ extension ModelContainer {
     /// The lock comes first: without it the files stay, and so must the container that is open for them. Whoever holds it
     /// may also be opening the store, so waiting for it while the cache is locked could block both.
     /// Exchanges that are still queued belong to the old store, so the epoch ends before that is deleted.
-    static func resetSharedStore(in cache: SharedContainerCache, directory: URL, lockTimeout: TimeInterval = 5.0) throws {
+    /// Whether to cancel is asked again after waiting for both, because the caller may have run out of time meanwhile.
+    static func resetSharedStore(
+        in cache: SharedContainerCache, directory: URL, lockTimeout: TimeInterval = 5.0, shouldCancel: (() -> Bool)? = nil,
+    ) throws {
         let lockURL = try SharedStoreLock.defaultURL(findDirectory: { directory })
-        try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) {
-            try HistoryErasureEpoch.advance(epochURL: HistoryErasureEpoch.url(in: directory))
-            try cache.reset { try removeStore(at: storeURL(in: directory)) }
+        try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout, shouldCancel: shouldCancel) {
+            try cache.reset(preparing: {
+                guard shouldCancel?() != true else { throw SharedStoreLockError.cancelled }
+                try HistoryErasureEpoch.advance(epochURL: HistoryErasureEpoch.url(in: directory))
+            }, removing: {
+                try removeStore(at: storeURL(in: directory))
+            })
         }
     }
 
