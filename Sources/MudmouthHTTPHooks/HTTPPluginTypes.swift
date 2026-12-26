@@ -65,9 +65,15 @@ public struct HTTPPluginEnterResult: Sendable {
     /// same deadline. `false` rejects the whole result exactly like a failed `HTTPPluginProcessing.isAuthorized`; `nil` leaves
     /// the decision to that check alone.
     public var isAuthorized: (@Sendable () async -> Bool)?
+    /// Whether the result may still be applied, for a revocation recorded after the authorization checks answered, while
+    /// the result was waiting for the event loop. Asked at most once, on the event loop and immediately before the result
+    /// is applied, so it must return without blocking. `false` rejects the whole result exactly like a failed
+    /// `isAuthorized`; `nil` applies it.
+    public var isStillValid: (@Sendable () -> Bool)?
     /// The side effects of the phase. Called at most once, and only when the result is committed: the phase finished in
-    /// time, the authorization checks after it succeeded, the connection is still open and `body` could be applied.
-    /// Otherwise it is released without a call, and the original message is forwarded or the connection closes.
+    /// time, the authorization checks after it succeeded, `isStillValid` agreed, the connection is still open and `body`
+    /// could be applied. Otherwise it is released without a call, and the original message is forwarded or the connection
+    /// closes.
     ///
     /// Runs on a serial queue of the connection, never on its event loop, so it may take locks. It does not delay the
     /// message, which may already be forwarded, or its connection closed, by the time it runs.
@@ -76,10 +82,12 @@ public struct HTTPPluginEnterResult: Sendable {
     public init(
         body: Data? = nil,
         isAuthorized: (@Sendable () async -> Bool)? = nil,
+        isStillValid: (@Sendable () -> Bool)? = nil,
         onAccept: (@Sendable () -> Void)? = nil,
     ) {
         self.body = body
         self.isAuthorized = isAuthorized
+        self.isStillValid = isStillValid
         self.onAccept = onAccept
     }
 }

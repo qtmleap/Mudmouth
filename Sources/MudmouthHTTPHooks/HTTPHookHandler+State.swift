@@ -78,10 +78,17 @@ extension HTTPHookHandler {
     struct Outcome: Sendable {
         var authorized: Bool
         var replacement: Data?
+        /// The answer of `authorized` can be outdated by the time the event loop gets to the outcome.
+        var isStillValid: (@Sendable () -> Bool)?
         /// Dropped together with an outcome that comes too late or is not authorized.
         var onAccept: (@Sendable () -> Void)?
         /// `nil` when no callback finished: revoked before it ran, or already reported as timed out or busy.
         var kind: HTTPHookDiagnostic.Kind?
+
+        /// Calls foreign code: ask once per outcome, on the event loop, immediately before applying it.
+        func isStillAuthorized() -> Bool {
+            authorized && (isStillValid?() ?? true)
+        }
     }
 
     /// Runs one enter callback between two authorization checks. Its error text is dropped on purpose.
@@ -95,6 +102,7 @@ extension HTTPHookHandler {
         do {
             let result = try await processor.processEnter(phase, request: request, response: response)
             outcome.replacement = result.body
+            outcome.isStillValid = result.isStillValid
             outcome.onAccept = result.onAccept
             isResultAuthorized = result.isAuthorized
             outcome.kind = .executed

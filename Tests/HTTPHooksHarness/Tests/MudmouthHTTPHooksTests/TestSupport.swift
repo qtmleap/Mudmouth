@@ -139,6 +139,8 @@ final class FakeProcessor: HTTPPluginProcessing, @unchecked Sendable {
     /// Attached to every enter result.
     var isResultAuthorized: (@Sendable () async -> Bool)?
     /// Attached to every enter result.
+    var isResultStillValid: (@Sendable () -> Bool)?
+    /// Attached to every enter result.
     var onAccept: (@Sendable () -> Void)?
     /// Suspends the authorization check with this number (from 1). Such a check also answers after it was cancelled.
     var holdCheck: (@Sendable (Int) async -> Void)?
@@ -267,7 +269,8 @@ final class FakeProcessor: HTTPPluginProcessing, @unchecked Sendable {
         _ phase: HTTPPluginPhase, request: HTTPPluginRequest, response: HTTPPluginResponse?,
     ) async throws -> HTTPPluginEnterResult {
         try await HTTPPluginEnterResult(
-            body: process(phase, request: request, response: response), isAuthorized: isResultAuthorized, onAccept: onAccept,
+            body: process(phase, request: request, response: response),
+            isAuthorized: isResultAuthorized, isStillValid: isResultStillValid, onAccept: onAccept,
         )
     }
 }

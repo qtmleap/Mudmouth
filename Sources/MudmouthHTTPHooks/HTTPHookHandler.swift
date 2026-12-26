@@ -197,9 +197,7 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
 
     private var leaves: [UInt64: Leave] = [:]
     private var nextLeaveID: UInt64 = 0
-    private static var maxLeaves: Int {
-        4
-    }
+    private static let maxLeaves = 4
 
     private var bufferedTotal: Int {
         (collectedRequest?.bytes ?? 0) + (pendingRequest?.collected.bytes ?? 0)
@@ -560,8 +558,9 @@ private extension HTTPHookHandler {
         requestPhase.invalidate()
         requestAuthorizationRecheck = false
         pendingRequest = nil
-        guard isConsentGranted(), outcome.authorized, context.channel.isActive else {
-            closeConnection(context, aborting: !outcome.authorized)
+        let isAuthorized = outcome.isStillAuthorized()
+        guard isConsentGranted(), isAuthorized, context.channel.isActive else {
+            closeConnection(context, aborting: !isAuthorized)
             return
         }
         forwardCollectedRequest(pending.collected, original: pending.original, outcome: outcome, context: context)
@@ -877,8 +876,9 @@ private extension HTTPHookHandler {
         responsePhase.invalidate()
         responseAuthorizationRecheck = false
         pendingResponse = nil
-        guard isConsentGranted(), outcome.authorized, context.channel.isActive else {
-            closeConnection(context, aborting: !outcome.authorized)
+        let isAuthorized = outcome.isStillAuthorized()
+        guard isConsentGranted(), isAuthorized, context.channel.isActive else {
+            closeConnection(context, aborting: !isAuthorized)
             return
         }
         forwardCollectedResponse(pending.collected, original: pending.original, outcome: outcome, context: context)

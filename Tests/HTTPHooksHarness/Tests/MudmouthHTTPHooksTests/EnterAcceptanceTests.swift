@@ -275,6 +275,17 @@ final class EnterAcceptanceTests: XCTestCase {
             return checks
         }
 
+        /// Attaches the check that precedes the application of the result, and counts its calls.
+        func validate(_ isStillValid: @escaping @Sendable () -> Bool) -> Counter {
+            let checks = Counter()
+            rig.processor.isResultStillValid = { [loop = rig.loop, phase] in
+                XCTAssertTrue(loop.inEventLoop, "\(phase)")
+                checks.increment()
+                return isStillValid()
+            }
+            return checks
+        }
+
         func suspendFinalCheck() async throws {
             try await start()
             try await expectTrue(rig.eventually { rig.processor.authorizationCheckCount == finalNumber }, "\(phase)")
@@ -351,6 +362,105 @@ final class EnterAcceptanceTests: XCTestCase {
                 throw error
             }
             await finalCheck.open()
+        }
+    }
+}
+
+// MARK: - Validity at the event loop
+
+@available(macOS 14, iOS 17, *)
+extension EnterAcceptanceTests {
+    /// Every phase with and without side effects.
+    private static let variants = phases.flatMap { [($0, true), ($0, false)] }
+
+    /// Both authorization checks succeed. The revocation is recorded while the result waits for the event loop.
+    func testAResultRevokedOnItsWayToTheEventLoopIsDiscarded() async throws {
+        for ((phase, hasSideEffects), body) in Self.variants.flatMap({ [($0, Data(Fixture.mutated.utf8)), ($0, nil)] }) {
+            let label = "\(phase), side effects: \(hasSideEffects), replacement: \(body != nil)"
+            try await run(phase) { scene in
+                let isValid = Flag(true)
+                let authorizations = scene.replaceBody { [loop = scene.rig.loop] in
+                    // The loop is FIFO: this lands ahead of the result, which is only queued after the check has answered.
+                    loop.execute { isValid.set(false) }
+                    return true
+                }
+                let validations = scene.validate { isValid.get }
+                scene.rig.processor.setResult(phase, .success(body))
+                if !hasSideEffects {
+                    scene.rig.processor.onAccept = nil
+                }
+                await scene.finalCheck.open()
+                try await scene.start()
+                try await expectTrue(scene.rig.waitForClose(), label)
+                try await scene.assertDiscarded(isClosed: true)
+                XCTAssertEqual(authorizations.count, 1, label)
+                XCTAssertEqual(validations.count, 1, label)
+                try await expectTrue(scene.rig.processor.isAuthorized(), label)
+            }
+        }
+    }
+
+    func testAResultThatIsStillValidIsCommittedOnce() async throws {
+        for (phase, hasSideEffects) in Self.variants {
+            try await assertCommitted(phase, hasSideEffects: hasSideEffects, isValidated: true)
+        }
+    }
+
+    func testAResultWithoutAValidityCheckIsCommittedOnce() async throws {
+        for (phase, hasSideEffects) in Self.variants {
+            try await assertCommitted(phase, hasSideEffects: hasSideEffects, isValidated: false)
+        }
+    }
+
+    func testAValidResultCannotReplaceTheAuthorizationChecks() async throws {
+        for (phase, isGeneral) in Self.phases.flatMap({ [($0, true), ($0, false)] }) {
+            try await run(phase) { scene in
+                _ = scene.replaceBody { isGeneral }
+                let validations = scene.validate { true }
+                try await scene.suspendFinalCheck()
+                scene.rig.processor.setAuthorized(!isGeneral)
+                await scene.finalCheck.open()
+                try await expectTrue(scene.rig.waitForClose(), "\(phase)")
+                try await scene.assertDiscarded(isClosed: true)
+                XCTAssertEqual(validations.count, 0, "\(phase)")
+            }
+        }
+    }
+
+    func testAResultThatComesTooLateIsNotValidated() async throws {
+        for phase in Self.phases {
+            try await run(phase) { scene in
+                _ = scene.replaceBody { true }
+                let validations = scene.validate { false }
+                try await scene.suspendFinalCheck()
+                await scene.rig.loop.advanceTime(by: .seconds(5))
+                try await expectEqual(scene.forwarded(), [scene.original], "\(phase): the original is forwarded instead")
+                try await scene.assertDiscarded()
+                XCTAssertEqual(validations.count, 0, "\(phase)")
+                XCTAssertTrue(scene.rig.downstream.isActive, "\(phase)")
+            }
+        }
+    }
+
+    private func assertCommitted(_ phase: HTTPPluginPhase, hasSideEffects: Bool, isValidated: Bool) async throws {
+        let label = "\(phase), side effects: \(hasSideEffects)"
+        try await run(phase) { scene in
+            let authorizations = scene.replaceBody { true }
+            let validations = isValidated ? scene.validate { true } : Counter()
+            if !hasSideEffects {
+                scene.rig.processor.onAccept = nil
+            }
+            await scene.finalCheck.open()
+            try await scene.start()
+            try await expectEqual(scene.forwarded(), [Fixture.mutated], label)
+            let commits = hasSideEffects ? 1 : 0
+            try await expectTrue(scene.rig.eventually { scene.accepted.count == commits }, label)
+            await scene.rig.loop.advanceTime(by: .seconds(20))
+            try await scene.rig.quiet()
+            XCTAssertEqual(scene.accepted.count, commits, label)
+            XCTAssertEqual(authorizations.count, 1, label)
+            XCTAssertEqual(validations.count, isValidated ? 1 : 0, label)
+            XCTAssertTrue(scene.rig.downstream.isActive, label)
         }
     }
 }
