@@ -162,7 +162,8 @@ public final class CaptureFailureLogTests: XCTestCase {
                     _ = try? log.append([failures[index]])
                 }
             }
-            XCTAssertEqual(try app.read(), .init(clearGeneration: round))
+            XCTAssertEqual(try app.read().failures, [])
+            XCTAssertEqual(try app.read().clearGeneration, round)
         }
     }
 
@@ -303,7 +304,7 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertEqual(try real.read().failures.map(\.host), ["/real", "/added"])
         try ProxyRecorder.clearRecentFailures(in: log, defaults: defaults)
         XCTAssertEqual(try real.read().failures, [])
-        XCTAssertEqual(try real.clearGeneration(), 1)
+        XCTAssertEqual(try real.latestClear().clearGeneration, 1)
 
         // A success is not kept either.
         found.withLock { $0 = nil }
@@ -339,7 +340,7 @@ public final class CaptureFailureLogTests: XCTestCase {
 
     /// A failure that happens now, but is written later.
     private func pending(_ host: String, in log: CaptureFailureLog) throws -> PendingFailure {
-        try .init(failure: failure(host), clearGeneration: log.clearGeneration())
+        try .init(failure: failure(host), latestClear: log.latestClear())
     }
 
     private func makeDefaults() throws -> UserDefaults {

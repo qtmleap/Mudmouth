@@ -48,7 +48,7 @@ extension ProxyRecorder {
     /// still covers it, and one before it happened does not, see `CaptureFailureLog`.
     /// Failures that arrive before the flush ends are written by it, so a taken lock is never waited for once per failure.
     static func addFailure(_ failure: CaptureFailure, in log: CaptureFailureLog) {
-        guard log.pending.add(failure, clearGeneration: try? log.clearGeneration()) else { return }
+        guard log.pending.add(failure, latestClear: try? log.latestClear()) else { return }
         let notifier = HistoryChangeNotifier.shared
         failuresQueue.async { flushFailures(of: log, notifier: notifier) }
     }

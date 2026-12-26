@@ -14,26 +14,26 @@ import XCTest
 public final class CaptureFailureGenerationTests: XCTestCase {
     func testTheNumberOfClearsOutlivesTheLog() throws {
         let log = try CaptureFailureLog(directory: makeDirectory())
-        XCTAssertEqual(try log.clearGeneration(), 0)
+        XCTAssertEqual(try log.latestClear().clearGeneration, 0)
         let first = try pending("/first", in: log)
         XCTAssertFalse(try log.clear())
         let second = try pending("/second", in: log)
         XCTAssertFalse(try log.clear())
-        XCTAssertEqual(try log.clearGeneration(), 2)
+        XCTAssertEqual(try log.latestClear().clearGeneration, 2)
 
         for damaged in ["damaged", nil] {
             try FileManager.default.removeItem(at: log.fileURL)
             try damaged.map { try Data($0.utf8).write(to: log.fileURL) }
             XCTAssertFalse(try log.append([first, second]))
             XCTAssertTrue(try log.append([first, second, pending("/new", in: log)]))
-            XCTAssertEqual(try log.read(), try .init(clearGeneration: 2, failures: [XCTUnwrap(log.read().failures.last)]))
+            XCTAssertEqual(try log.read().clearGeneration, 2)
             XCTAssertEqual(try log.read().failures.map(\.host), ["/new"])
         }
 
         // Without the marker the log still knows, so the count does not start over.
         try Data("damaged".utf8).write(to: markerURL(of: log))
         XCTAssertTrue(try log.clear())
-        XCTAssertEqual(try log.clearGeneration(), 3)
+        XCTAssertEqual(try log.latestClear().clearGeneration, 3)
         XCTAssertFalse(try log.append([first, second]))
     }
 
@@ -57,11 +57,12 @@ public final class CaptureFailureGenerationTests: XCTestCase {
         let log = try CaptureFailureLog(directory: makeDirectory())
         let buffered = try bufferAcrossClear(in: log) { try FileManager.default.removeItem(at: markerURL(of: log)) }
         XCTAssertTrue(log.pending.isEmpty)
-        XCTAssertEqual(try log.read(), .init(clearGeneration: 1))
+        XCTAssertEqual(try log.read().failures, [])
+        XCTAssertEqual(try log.read().clearGeneration, 1)
 
         try? FileManager.default.removeItem(at: markerURL(of: log))
         // The log still knows, so a new failure is told apart from the erased one.
-        XCTAssertEqual(try log.clearGeneration(), 1)
+        XCTAssertEqual(try log.latestClear().clearGeneration, 1)
         XCTAssertFalse(try log.append([buffered]))
         try FileManager.default.removeItem(at: markerURL(of: log))
         XCTAssertTrue(try log.append([buffered, pending("/new", in: log)]))
@@ -69,7 +70,7 @@ public final class CaptureFailureGenerationTests: XCTestCase {
 
         // Adding a failure wrote the marker again, which now outlives the log.
         try FileManager.default.removeItem(at: log.fileURL)
-        XCTAssertEqual(try log.clearGeneration(), 1)
+        XCTAssertEqual(try log.latestClear().clearGeneration, 1)
         XCTAssertFalse(try log.append([buffered]))
     }
 
@@ -77,8 +78,9 @@ public final class CaptureFailureGenerationTests: XCTestCase {
     func testAMarkerBehindTheLogDoesNotLowerTheNumberOfClears() throws {
         let log = try CaptureFailureLog(directory: makeDirectory())
         let buffered = try bufferAcrossClear(in: log) { try Data(#"{"clearGeneration":0}"#.utf8).write(to: markerURL(of: log)) }
-        XCTAssertEqual(try log.read(), .init(clearGeneration: 1))
-        XCTAssertEqual(try log.clearGeneration(), 1)
+        XCTAssertEqual(try log.read().failures, [])
+        XCTAssertEqual(try log.read().clearGeneration, 1)
+        XCTAssertEqual(try log.latestClear().clearGeneration, 1)
         XCTAssertTrue(try log.append([buffered, pending("/new", in: log)]))
         XCTAssertEqual(try log.read().failures.map(\.host), ["/new"])
     }
@@ -152,14 +154,15 @@ public final class CaptureFailureGenerationTests: XCTestCase {
 
     private func assertNothingIsAddedUntilCleared(_ log: CaptureFailureLog, buffered: PendingFailure, _ message: String) throws {
         XCTAssertEqual(log.pending.count, 1, message)
-        XCTAssertThrowsError(try log.clearGeneration(), message)
+        XCTAssertThrowsError(try log.latestClear().clearGeneration, message)
         XCTAssertThrowsError(try log.append([buffered]), message)
         XCTAssertThrowsError(try log.read(), message)
         let stored = try JSONDecoder().decode(CaptureFailureLog.Contents.self, from: Data(contentsOf: log.fileURL))
-        XCTAssertEqual(stored, .init(clearGeneration: 1), message)
+        XCTAssertEqual(stored.failures, [], message)
+        XCTAssertEqual(stored.clearGeneration, 1, message)
 
         XCTAssertFalse(try log.clear(), message)
-        XCTAssertEqual(try log.clearGeneration(), 2, message)
+        XCTAssertEqual(try log.latestClear().clearGeneration, 2, message)
         XCTAssertFalse(try log.append([buffered]), message)
         // Flushes the erased one as well.
         ProxyRecorder.addFailure(failure("/new"), in: log)
@@ -174,7 +177,7 @@ public final class CaptureFailureGenerationTests: XCTestCase {
 
     /// A failure that happens now, but is written later.
     private func pending(_ host: String, in log: CaptureFailureLog) throws -> PendingFailure {
-        try .init(failure: failure(host), clearGeneration: log.clearGeneration())
+        try .init(failure: failure(host), latestClear: log.latestClear())
     }
 
     private func markerURL(of log: CaptureFailureLog) throws -> URL {

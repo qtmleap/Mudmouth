@@ -10,8 +10,8 @@ import os
 /// A failure that is not written yet.
 struct PendingFailure: Sendable {
     let failure: CaptureFailure
-    /// How often the log had been cleared when the failure happened. Kept however often writing it is tried again.
-    let clearGeneration: Int
+    /// The latest clear of the log when the failure happened. Kept however often writing it is tried again.
+    let latestClear: CaptureFailureLog.ClearMarker
 }
 
 /// The failures of one log that are not written yet. At most as many as the log can hold: older ones would not be kept
@@ -19,7 +19,7 @@ struct PendingFailure: Sendable {
 final class PendingFailures: Sendable {
     private struct State {
         var failures: [PendingFailure] = []
-        var clearGeneration = 0
+        var latestClear = CaptureFailureLog.ClearMarker()
         var isFlushing = false
         var drainDeadline: ContinuousClock.Instant?
     }
@@ -38,12 +38,12 @@ final class PendingFailures: Sendable {
     }
 
     /// Never waits for the lock of the log or the disk. Returns whether the caller has to schedule a flush.
-    /// - Parameter clearGeneration: `nil` when it cannot be read. The last known one is used then, or 0 for a log that was
+    /// - Parameter latestClear: `nil` when it cannot be read. The last known one is used then, or that of a log that was
     ///   never cleared: a clear that went unnoticed must cover the failure, even if it might have happened afterwards.
-    func add(_ failure: CaptureFailure, clearGeneration: Int?) -> Bool {
+    func add(_ failure: CaptureFailure, latestClear: CaptureFailureLog.ClearMarker?) -> Bool {
         state.withLock { state in
-            state.clearGeneration = clearGeneration ?? state.clearGeneration
-            let added = PendingFailure(failure: failure, clearGeneration: state.clearGeneration)
+            state.latestClear = latestClear ?? state.latestClear
+            let added = PendingFailure(failure: failure, latestClear: state.latestClear)
             state.failures = (state.failures + [added]).suffix(CaptureFailureLog.maxFailures)
             defer { state.isFlushing = true }
             return !state.isFlushing

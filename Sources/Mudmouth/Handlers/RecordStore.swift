@@ -36,6 +36,7 @@ final class RecordStore: @unchecked Sendable {
     private let operations: Operations
     private let maxTotalBytes: Int
     private let lockURL: URL?
+    private let epochURL: URL?
     /// Seconds to wait for the lock. The exchanges that wait meanwhile use up the recording budget, so it must end even
     /// when the holder of the lock never finishes.
     private let lockTimeout: TimeInterval
@@ -65,7 +66,9 @@ final class RecordStore: @unchecked Sendable {
         lockTimeout: TimeInterval = defaultLockTimeout,
         contentionCooldown: Duration = .seconds(2),
         followUpDelay: Duration = .milliseconds(50),
+        epochURL: URL? = nil,
     ) {
+        self.epochURL = epochURL
         self.contentionCooldown = contentionCooldown
         self.followUpDelay = followUpDelay
         self.container = container
@@ -82,10 +85,13 @@ final class RecordStore: @unchecked Sendable {
         defaults: UserDefaults = CaptureAuthorization.defaults,
         lockURL: URL? = nil,
         lockTimeout: TimeInterval = defaultLockTimeout,
+        epochURL: URL? = nil,
         open: () throws -> ModelContainer = ModelContainer.openShared,
     ) -> RecordStore? {
         do {
-            return try RecordStore(container: open(), defaults: defaults, lockURL: lockURL, lockTimeout: lockTimeout)
+            return try RecordStore(
+                container: open(), defaults: defaults, lockURL: lockURL, lockTimeout: lockTimeout, epochURL: epochURL,
+            )
         } catch {
             ProxyRecorder.setRecordingError(.storeUnavailable, in: defaults)
             return nil
@@ -93,7 +99,8 @@ final class RecordStore: @unchecked Sendable {
     }
 
     /// Saves one exchange after the ones enqueued before, without blocking the caller. `completion` runs on the queue.
-    /// Once the store is drained, the exchange is lost, which is flagged and counted.
+    /// Once the store is drained, the exchange is lost, which is flagged and counted. The caller only reads the small file
+    /// of the epoch, without a lock: an erasure of the history before the exchange is saved still covers it.
     func enqueue(
         _ message: HTTP.MessageContainer,
         isCounted: Bool = false,
@@ -101,11 +108,16 @@ final class RecordStore: @unchecked Sendable {
         completion: @escaping @Sendable (UUID?) -> Void,
     ) {
         let notifier = HistoryChangeNotifier.shared
-        let pending = PendingSaves.Save(isCounted: isCounted, isConsentGranted: isConsentGranted)
+        let epoch = Result { try HistoryErasureEpoch.current(epochURL: epochURL) }
+        // The user does not want an erased exchange any more, just like one without consent.
+        let isWanted: @Sendable () -> Bool = { [epochURL] in
+            isConsentGranted() && !Self.isErased(since: epoch, epochURL: epochURL)
+        }
+        let pending = PendingSaves.Save(isCounted: isCounted, isWanted: isWanted)
         let isAccepted = pendingSaves.add(pending) { id in
             writer.queue.async { [self] in
                 HistoryChangeNotifier.$shared.withValue(notifier) {
-                    completion(pendingSaves.start(id) ? save(message, id: id, isConsentGranted: isConsentGranted) : nil)
+                    completion(pendingSaves.start(id) ? save(message, id: id, epoch: epoch, isWanted: isWanted) : nil)
                 }
             }
         }
@@ -115,18 +127,30 @@ final class RecordStore: @unchecked Sendable {
         }
     }
 
+    /// Whether the history was erased after `epoch`. `false` when that is unknown: such an exchange is not saved either, but
+    /// as a loss, so that a damaged file does not go unnoticed.
+    private static func isErased(since epoch: Result<String?, any Error>, epochURL: URL?) -> Bool {
+        do {
+            return try HistoryErasureEpoch.current(epochURL: epochURL) != epoch.get()
+        } catch {
+            return false
+        }
+    }
+
     /// Saves one exchange and returns its record ID, or `nil` after flagging and counting the loss. An exchange is lost
-    /// when the lock stays taken for longer than `lockTimeout`, or until the deadline of a drain. Without consent nothing is
-    /// saved, which is not a loss.
-    private func save(_ message: HTTP.MessageContainer, id: Int, isConsentGranted: () -> Bool) -> UUID? {
+    /// when the lock stays taken for longer than `lockTimeout`, or until the deadline of a drain, or when it is unknown
+    /// whether the history was erased since. Without consent or after an erasure nothing is saved, which is not a loss.
+    private func save(
+        _ message: HTTP.MessageContainer, id: Int, epoch: Result<String?, any Error>, isWanted: () -> Bool,
+    ) -> UUID? {
         defer { pendingSaves.finish(id) }
-        guard isConsentGranted() else { return nil }
+        guard isWanted() else { return nil }
         let host = message.request.host
         let bytes = message.request.storedByteCount + message.response.storedByteCount
         do {
             // Covers pruning too: the app may be deleting the same oldest records.
             let saved = try withStoreLock {
-                try saveLocked(message, isConsentGranted: isConsentGranted).map { id in
+                try saveLocked(message, epoch: epoch, isWanted: isWanted).map { id in
                     unprunedHosts.insert(host)
                     return (id: id, retention: enforceLimits(adding: bytes))
                 }
@@ -146,7 +170,7 @@ final class RecordStore: @unchecked Sendable {
         } catch {
             // An exchange that must not be recorded any more is not a loss, however the attempt ended.
             // A drain that gave up on this one has counted it already.
-            if let pending = pendingSaves.finish(id), isConsentGranted() {
+            if let pending = pendingSaves.finish(id), isWanted() {
                 let reason = (error as? SaveFailure)?.reason ?? .saveFailed
                 ProxyRecorder.flagLostExchange(reason, isCounted: pending.isCounted, in: defaults)
             }
@@ -180,9 +204,17 @@ final class RecordStore: @unchecked Sendable {
         let reason: ProxyRecorder.RecordingError
     }
 
-    /// Returns `nil` without saving anything when the consent was withdrawn while waiting for the lock or since.
-    private func saveLocked(_ message: HTTP.MessageContainer, isConsentGranted: () -> Bool) throws -> UUID? {
-        guard isConsentGranted() else { return nil }
+    /// Returns `nil` without saving anything when the consent was withdrawn, or the history erased, while waiting for the
+    /// lock or since. Throws when it is unknown whether the history was erased. That cannot change while the lock is held.
+    private func saveLocked(
+        _ message: HTTP.MessageContainer, epoch: Result<String?, any Error>, isWanted: () -> Bool,
+    ) throws -> UUID? {
+        do {
+            guard try HistoryErasureEpoch.current(epochURL: epochURL) == epoch.get() else { return nil }
+        } catch {
+            throw SaveFailure(reason: .saveFailed)
+        }
+        guard isWanted() else { return nil }
         let context = writer.context
         let host = message.request.host
         let group: RecordGroup?
@@ -201,7 +233,7 @@ final class RecordStore: @unchecked Sendable {
             context.insert(RecordGroup(host: host, records: [record]))
         }
         // The app erases the history after a withdrawal, so nothing may be added to it from then on.
-        guard isConsentGranted() else {
+        guard isWanted() else {
             context.rollback()
             return nil
         }
@@ -345,9 +377,9 @@ extension RecordStore {
         flagAbandoned(pendingSaves.abandon(includingStarted: true))
     }
 
-    /// Without consent nothing would have been saved, which is not a loss.
+    /// Without consent or after an erasure nothing would have been saved, which is not a loss.
     private func flagAbandoned(_ saves: [PendingSaves.Save]) {
-        for save in saves where save.isConsentGranted() {
+        for save in saves where save.isWanted() {
             ProxyRecorder.flagLostExchange(.saveFailed, isCounted: save.isCounted, in: defaults)
         }
     }

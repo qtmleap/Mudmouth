@@ -13,12 +13,13 @@ final class PendingSaves: Sendable {
     struct Save: Sendable {
         /// The exchange was counted as dropped before, because it is incomplete.
         let isCounted: Bool
-        let isConsentGranted: @Sendable () -> Bool
+        /// `false` without consent, or once the history was erased.
+        let isWanted: @Sendable () -> Bool
         fileprivate var isStarted = false
 
-        init(isCounted: Bool, isConsentGranted: @escaping @Sendable () -> Bool) {
+        init(isCounted: Bool, isWanted: @escaping @Sendable () -> Bool) {
             self.isCounted = isCounted
-            self.isConsentGranted = isConsentGranted
+            self.isWanted = isWanted
         }
     }
 

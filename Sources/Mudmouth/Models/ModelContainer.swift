@@ -110,9 +110,11 @@ extension ModelContainer {
 
     /// The lock comes first: without it the files stay, and so must the container that is open for them. Whoever holds it
     /// may also be opening the store, so waiting for it while the cache is locked could block both.
+    /// Exchanges that are still queued belong to the old store, so the epoch ends before that is deleted.
     static func resetSharedStore(in cache: SharedContainerCache, directory: URL, lockTimeout: TimeInterval = 5.0) throws {
         let lockURL = try SharedStoreLock.defaultURL(findDirectory: { directory })
         try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) {
+            try HistoryErasureEpoch.advance(epochURL: HistoryErasureEpoch.url(in: directory))
             try cache.reset { try removeStore(at: storeURL(in: directory)) }
         }
     }
