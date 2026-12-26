@@ -11,7 +11,14 @@ import NIOHTTP1
 /// Receives the messages that were actually forwarded, in forwarding order.
 /// Confined to the connection's event loop. Interim 1xx responses are never reported.
 public protocol HTTPExchangeObserving: AnyObject {
+    /// A request head arrived. Called before anything else happens to the request, which may then wait for earlier requests,
+    /// for the rest of its body or for a hook, and may never be forwarded. The result is passed to
+    /// `requestHead(_:arrival:)` once this same request is forwarded.
+    func requestArrived(_ head: HTTPRequestHead) -> (any Sendable)?
     func requestHead(_ head: HTTPRequestHead)
+    /// Same moment as `requestHead(_:)`, with what `requestArrived(_:)` returned for this request. Observers that care about
+    /// when the request arrived override both; the default drops `arrival`.
+    func requestHead(_ head: HTTPRequestHead, arrival: (any Sendable)?)
     func requestBody(_ buffer: ByteBuffer)
     func responseHead(_ head: HTTPResponseHead)
     func responseBody(_ buffer: ByteBuffer)
@@ -48,6 +55,14 @@ public enum HTTPExchangeFailureReason: String, Sendable, CaseIterable {
 }
 
 public extension HTTPExchangeObserving {
+    func requestArrived(_: HTTPRequestHead) -> (any Sendable)? {
+        nil
+    }
+
+    func requestHead(_ head: HTTPRequestHead, arrival _: (any Sendable)?) {
+        requestHead(head)
+    }
+
     func responseEnd(written _: EventLoopFuture<Void>) {
         responseEnd()
     }

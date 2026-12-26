@@ -37,11 +37,16 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     private struct PendingRecord {
         var message: HTTP.MessageContainer
         let reservation: RecordingBudget.Reservation
-        /// Read when the request arrived. Erasing the history from then on covers the exchange too, even while its response
-        /// or the end of it is still on the way.
+        /// Read when the request arrived. Erasing the history from then on covers the exchange too, even while the request
+        /// waits to be forwarded, or while its response or the end of it is still on the way.
         let epoch: Result<String, any Error>
         /// A part of a body did not fit into the budget. Such an exchange is counted only once.
         var isIncomplete = false
+    }
+
+    /// What is remembered of a request until it is forwarded.
+    private struct Arrival: Sendable {
+        let epoch: Result<String, any Error>
     }
 
     /// Records kept for each host. Older ones are deleted when a new exchange is saved.
@@ -68,8 +73,24 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
         options.first { $0.capture && $0.host.lowercased() == host }
     }
 
+    /// The host of a request that may be recorded.
+    private func recordableHost(of head: HTTPRequestHead) -> String? {
+        guard isConsentGranted(), let host = connectHost()?.canonicalHost ?? head.host, captureOption(for: host) != nil else { return nil }
+        return host
+    }
+
+    public func requestArrived(_ head: HTTPRequestHead) -> (any Sendable)? {
+        recordableHost(of: head).map { _ in Arrival(epoch: stores.captureEpoch()) }
+    }
+
+    /// For a request that is forwarded as soon as it arrives.
     public func requestHead(_ head: HTTPRequestHead) {
-        guard isConsentGranted(), let host = connectHost()?.canonicalHost ?? head.host, captureOption(for: host) != nil, stores.prepare() else {
+        requestHead(head, arrival: requestArrived(head))
+    }
+
+    /// - Parameter arrival: Without one the request is not recorded, because it is unknown which erasures cover it.
+    public func requestHead(_ head: HTTPRequestHead, arrival: (any Sendable)?) {
+        guard let host = recordableHost(of: head), let arrival = arrival as? Arrival, stores.prepare() else {
             queues.append(nil)
             return
         }
@@ -80,7 +101,7 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
             dropExchange()
             return
         }
-        queues.append(.init(message: .init(request: request), reservation: reservation, epoch: stores.captureEpoch()))
+        queues.append(.init(message: .init(request: request), reservation: reservation, epoch: arrival.epoch))
     }
 
     public func requestBody(_ buffer: ByteBuffer) {

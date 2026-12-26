@@ -57,11 +57,11 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
             closeConnection(context)
             return
         }
-        let part = unwrapInboundIn(data)
+        let arrived = arrived(unwrapInboundIn(data))
         if requestBusy || !inboundQueue.isEmpty {
-            enqueueInbound(.part(part), context: context)
+            enqueueInbound(.part(arrived), context: context)
         } else {
-            handleRequestPart(part, context: context)
+            handleRequestPart(arrived, context: context)
         }
     }
 
@@ -299,7 +299,7 @@ private extension HTTPHookHandler {
 @available(macOS 14, iOS 17, *)
 private extension HTTPHookHandler {
     func enqueueInbound(_ item: QueuedInbound, context: ChannelHandlerContext) {
-        if case let .part(.body(buffer)) = item {
+        if case let .part((.body(buffer), _)) = item {
             inboundQueueBytes += buffer.readableBytes
         }
         inboundQueue.append(item)
@@ -325,11 +325,11 @@ private extension HTTPHookHandler {
             }
             let item = inboundQueue.removeFirst()
             switch item {
-                case let .part(part):
-                    if case let .body(buffer) = part {
+                case let .part(arrived):
+                    if case let .body(buffer) = arrived.part {
                         inboundQueueBytes -= buffer.readableBytes
                     }
-                    handleRequestPart(part, context: context)
+                    handleRequestPart(arrived, context: context)
                 case .inputClosed:
                     if case .collecting = requestStage {
                         abandonCollectedRequest(context: context)
@@ -346,10 +346,10 @@ private extension HTTPHookHandler {
         context.fireUserInboundEventTriggered(HTTPHookUpstreamFlush())
     }
 
-    func forwardRequestPart(_ part: HTTPServerRequestPart, context: ChannelHandlerContext) {
+    func forwardRequestPart(_ part: HTTPServerRequestPart, arrival: (any Sendable)? = nil, context: ChannelHandlerContext) {
         switch part {
             case let .head(head):
-                observer?.requestHead(head)
+                observer?.requestHead(head, arrival: arrival)
                 context.fireChannelRead(wrapInboundOut(.head(head)))
             case let .body(buffer):
                 observer?.requestBody(buffer)
@@ -359,28 +359,28 @@ private extension HTTPHookHandler {
         }
     }
 
-    func handleRequestPart(_ part: HTTPServerRequestPart, context: ChannelHandlerContext) {
+    func handleRequestPart(_ arrived: ArrivedPart, context: ChannelHandlerContext) {
         switch requestStage {
             case .idle:
-                guard case let .head(head) = part else {
-                    forwardRequestPart(part, context: context)
+                guard case let (.head(head), arrival) = arrived else {
+                    forwardRequestPart(arrived.part, context: context)
                     return
                 }
-                beginRequest(head, context: context)
+                beginRequest(head, arrival: arrival, context: context)
             case .streaming:
-                forwardRequestPart(part, context: context)
-                if case .end = part {
+                forwardRequestPart(arrived.part, arrival: arrived.arrival, context: context)
+                if case .end = arrived.part {
                     requestStage = .idle
                     if inboundQueue.isEmpty {
                         inboundBypass = false
                     }
                 }
             case .collecting:
-                collectRequestPart(part, context: context)
+                collectRequestPart(arrived, context: context)
         }
     }
 
-    func beginRequest(_ head: HTTPRequestHead, context: ChannelHandlerContext) {
+    func beginRequest(_ head: HTTPRequestHead, arrival: (any Sendable)?, context: ChannelHandlerContext) {
         if head.method == .CONNECT || HTTPHookMessage.isUpgrade(head.headers) {
             refusingRequest = true
             refusingUpgrade = head.method != .CONNECT
@@ -414,29 +414,29 @@ private extension HTTPHookHandler {
         exchanges.append(exchange)
         let admission = HTTPHookMessage.bodyAdmission(head.headers, maxBody: limits.bodyBytes)
         if request != nil, admission == .eligible {
-            collectedRequest = CollectedRequest(head: head, exchange: exchange)
+            collectedRequest = CollectedRequest(head: head, exchange: exchange, arrival: arrival)
             requestStage = .collecting
         } else {
             if case let .skipped(kind) = admission {
                 report(kind, for: request)
             }
-            forwardRequestPart(.head(head), context: context)
+            forwardRequestPart(.head(head), arrival: arrival, context: context)
             requestStage = .streaming
         }
     }
 
-    func collectRequestPart(_ part: HTTPServerRequestPart, context: ChannelHandlerContext) {
+    func collectRequestPart(_ arrived: ArrivedPart, context: ChannelHandlerContext) {
         guard var collected = collectedRequest else {
             requestStage = .idle
-            forwardRequestPart(part, context: context)
+            forwardRequestPart(arrived.part, arrival: arrived.arrival, context: context)
             return
         }
-        switch part {
+        switch arrived.part {
             case .head:
                 // Not valid HTTP; the decoder should have rejected it. Release what we hold and treat it as a new message.
                 abandonCollectedRequest(context: context)
                 requestStage = .idle
-                handleRequestPart(part, context: context)
+                handleRequestPart(arrived, context: context)
             case let .body(buffer):
                 collected.bytes += buffer.readableBytes
                 collected.bodies.append(buffer)
@@ -465,7 +465,7 @@ private extension HTTPHookHandler {
 
     /// Replays the original head and body parts. With `includeEnd == false` the rest of the message keeps streaming.
     func replayRequest(_ collected: CollectedRequest, trailers: HTTPHeaders?, includeEnd: Bool, context: ChannelHandlerContext) {
-        forwardRequestPart(.head(collected.head), context: context)
+        forwardRequestPart(.head(collected.head), arrival: collected.arrival, context: context)
         for body in collected.bodies {
             forwardRequestPart(.body(body), context: context)
         }
@@ -582,7 +582,7 @@ private extension HTTPHookHandler {
         collected.exchange.request?.headers = HTTPHookMessage.lowercasedHeaders(head.headers)
         let writeID = reserveWriteBodies(request: collected.exchange.request, response: nil)
 
-        forwardRequestPart(.head(head), context: context)
+        forwardRequestPart(.head(head), arrival: collected.arrival, context: context)
         for body in bodies {
             forwardRequestPart(.body(body), context: context)
         }

@@ -51,8 +51,11 @@ extension HTTPHookHandler {
         case collecting
     }
 
+    /// A part of a request with what the observer returned when it arrived, which is `nil` for anything but a head.
+    typealias ArrivedPart = (part: HTTPServerRequestPart, arrival: (any Sendable)?)
+
     enum QueuedInbound {
-        case part(HTTPServerRequestPart)
+        case part(ArrivedPart)
         case inputClosed
     }
 
@@ -61,6 +64,7 @@ extension HTTPHookHandler {
         var bodies: [ByteBuffer] = []
         var bytes = 0
         let exchange: Exchange
+        let arrival: (any Sendable)?
     }
 
     struct CollectedResponse {
@@ -94,6 +98,12 @@ extension HTTPHookHandler {
         // Immediately before applying or forwarding the buffered result.
         outcome.authorized = await processor.isAuthorized()
         return outcome
+    }
+
+    /// Lets the observer see a head before the request is queued or buffered.
+    func arrived(_ part: HTTPServerRequestPart) -> ArrivedPart {
+        guard case let .head(head) = part else { return (part, nil) }
+        return (part, observer?.requestArrived(head))
     }
 
     /// Reports exchanges that can no longer complete, by the authenticated host only.

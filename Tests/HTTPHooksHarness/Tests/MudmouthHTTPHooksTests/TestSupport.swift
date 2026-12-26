@@ -415,6 +415,7 @@ final class Rig {
         authority: String? = "api.example.com",
         limits: HTTPHookLimits = .init(),
         onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)? = nil,
+        observer: (any HTTPExchangeObserving)? = nil,
         configure: (FakeProcessor) -> Void = { _ in },
     ) async throws -> Rig {
         let loop = NIOAsyncTestingEventLoop()
@@ -443,7 +444,7 @@ final class Rig {
         let hook = HTTPHookHandler(
             authority: HTTPHookAuthority(host: authority),
             processor: installProcessor ? processor : nil,
-            observer: RecordingObserver(recorder: recorder),
+            observer: observer ?? RecordingObserver(recorder: recorder),
             isConsentGranted: { consent.get },
             configuration: HTTPHookConfiguration(limits: limits, onDiagnostic: onDiagnostic),
         )
@@ -617,11 +618,13 @@ extension Rig {
         authority: String? = "api.example.com",
         limits: HTTPHookLimits = .init(),
         onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)? = nil,
+        observer: (any HTTPExchangeObserving)? = nil,
         configure: (FakeProcessor) -> Void = { _ in },
         _ body: (Rig) async throws -> Void,
     ) async throws {
         let rig = try await make(
-            installProcessor: installProcessor, authority: authority, limits: limits, onDiagnostic: onDiagnostic, configure: configure,
+            installProcessor: installProcessor, authority: authority, limits: limits, onDiagnostic: onDiagnostic,
+            observer: observer, configure: configure,
         )
         do {
             try await body(rig)
