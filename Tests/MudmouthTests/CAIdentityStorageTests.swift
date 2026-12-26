@@ -53,8 +53,8 @@ public final class CAIdentityStorageTests: XCTestCase {
 
     // MARK: - Creation
 
-    func testFirstLaunchCreatesAndPersistsIdentity() throws {
-        let mudmouth = makeMudmouth()
+    func testFirstLaunchCreatesAndPersistsIdentity() async throws {
+        let mudmouth = await makeMudmouth()
 
         let certificate = try XCTUnwrap(mudmouth.certificate)
         XCTAssertEqual(try certificate.extensions.basicConstraints, .isCertificateAuthority(maxPathLength: 0))
@@ -63,24 +63,25 @@ public final class CAIdentityStorageTests: XCTestCase {
         XCTAssertNil(mudmouth.caLoadError)
         XCTAssertEqual(storage.writeCount, 2)
         // 次回起動時は保存済みのCAをそのまま使う
-        XCTAssertEqual(makeMudmouth().certificate, certificate)
+        let next = await makeMudmouth()
+        XCTAssertEqual(next.certificate, certificate)
         XCTAssertEqual(storage.writeCount, 2)
     }
 
-    func testPermittedDomainsAreInjectable() throws {
-        let mudmouth = Mudmouth(storage: storage, permittedDNSDomains: ["nintendo.net"], observeLifecycle: false)
+    func testPermittedDomainsAreInjectable() async throws {
+        let mudmouth = await makeMudmouth(permittedDNSDomains: ["nintendo.net"])
         let constraints = try XCTUnwrap(mudmouth.certificate?.extensions.nameConstraints)
         XCTAssertEqual(Array(constraints.permittedDNSDomains), ["nintendo.net"])
     }
 
     // MARK: - Transient failures
 
-    func testTransientReadFailureKeepsIdentityAndRecovers() throws {
+    func testTransientReadFailureKeepsIdentityAndRecovers() async throws {
         storage.local = try makeItems()
         let stored = storage.local
         storage.readError = .interactionNotAllowed
 
-        let mudmouth = makeMudmouth()
+        let mudmouth = await makeMudmouth()
         XCTAssertNil(mudmouth.certificate)
         XCTAssertFalse(mudmouth.isCAIdentityValid)
         guard case let .keychainUnavailable(status, _) = mudmouth.caLoadError else {
@@ -88,11 +89,15 @@ public final class CAIdentityStorageTests: XCTestCase {
         }
         XCTAssertEqual(status, errSecInteractionNotAllowed)
         XCTAssertThrowsError(try mudmouth.generateSiteKeyPair(hosts: ["api.lp1.av5ja.srv.nintendo.net"]))
-        XCTAssertThrowsError(try mudmouth.regenerateCAKeyPair())
+        await assertRegenerationFails(mudmouth) { error in
+            guard case .keychainUnavailable = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
         XCTAssertEqual(storage.writeCount, 0)
 
         storage.readError = nil
-        mudmouth.reloadCAIdentityIfNeeded()
+        await mudmouth.reloadCAIdentityIfNeeded()
         XCTAssertEqual(mudmouth.certificate?.derRepresentation, stored["certificate"])
         XCTAssertTrue(mudmouth.isCAIdentityValid)
         XCTAssertNil(mudmouth.caLoadError)
@@ -102,11 +107,11 @@ public final class CAIdentityStorageTests: XCTestCase {
 
     // MARK: - Inconsistent data
 
-    func testMismatchedPairIsReportedWithoutOverwriting() throws {
+    func testMismatchedPairIsReportedWithoutOverwriting() async throws {
         storage.local = try makeItems()
         storage.local["privateKey"] = try makeItems()["privateKey"]
 
-        let mudmouth = makeMudmouth()
+        let mudmouth = await makeMudmouth()
         assertMismatch(mudmouth)
         XCTAssertThrowsError(try mudmouth.generateSiteKeyPair(hosts: ["api.lp1.av5ja.srv.nintendo.net"])) { error in
             guard case CAIdentityError.keyCertificateMismatch = error else {
@@ -115,22 +120,22 @@ public final class CAIdentityStorageTests: XCTestCase {
         }
     }
 
-    func testMissingHalfIsReportedWithoutOverwriting() throws {
+    func testMissingHalfIsReportedWithoutOverwriting() async throws {
         let items = try makeItems()
         for key in items.keys {
             storage.local = items.filter { $0.key == key }
-            assertMismatch(makeMudmouth())
+            await assertMismatch(makeMudmouth())
         }
         storage.local = [:]
         storage.legacy = items.filter { $0.key == "privateKey" }
-        assertMismatch(makeMudmouth())
+        await assertMismatch(makeMudmouth())
     }
 
-    func testCorruptedDataIsReportedWithoutOverwriting() throws {
+    func testCorruptedDataIsReportedWithoutOverwriting() async throws {
         for key in try makeItems().keys {
             storage.local = try makeItems()
             storage.local[key] = Data([0xDE, 0xAD, 0xBE, 0xEF])
-            let mudmouth = makeMudmouth()
+            let mudmouth = await makeMudmouth()
             guard case .corruptedIdentity = mudmouth.caLoadError else {
                 return XCTFail("Unexpected error: \(String(describing: mudmouth.caLoadError))")
             }
@@ -141,22 +146,23 @@ public final class CAIdentityStorageTests: XCTestCase {
 
     // MARK: - Legacy migration
 
-    func testLegacyIdentityIsMigrated() throws {
+    func testLegacyIdentityIsMigrated() async throws {
         storage.legacy = try makeItems()
 
-        let mudmouth = makeMudmouth()
+        let mudmouth = await makeMudmouth()
         XCTAssertEqual(mudmouth.certificate?.derRepresentation, storage.legacy["certificate"])
         XCTAssertEqual(storage.local, storage.legacy)
     }
 
-    func testLegacyIdentityIsIgnoredWhileKeychainIsUnavailable() throws {
+    func testLegacyIdentityIsIgnoredWhileKeychainIsUnavailable() async throws {
         storage.legacy = try makeItems()
         storage.readError = .interactionNotAllowed
-        XCTAssertNil(makeMudmouth().certificate)
+        let unloaded = await makeMudmouth()
+        XCTAssertNil(unloaded.certificate)
 
         storage.readError = nil
         storage.legacyReadError = .interactionNotAllowed
-        let mudmouth = makeMudmouth()
+        let mudmouth = await makeMudmouth()
         guard case .keychainUnavailable = mudmouth.caLoadError else {
             return XCTFail("Unexpected error: \(String(describing: mudmouth.caLoadError))")
         }
@@ -166,23 +172,23 @@ public final class CAIdentityStorageTests: XCTestCase {
 
     // MARK: - Rollback
 
-    func testRegenerationReplacesIdentity() throws {
-        let mudmouth = makeMudmouth()
+    func testRegenerationReplacesIdentity() async throws {
+        let mudmouth = await makeMudmouth()
         let previous = mudmouth.certificate
-        try mudmouth.regenerateCAKeyPair()
+        try await mudmouth.regenerateCAKeyPair()
         XCTAssertNotEqual(mudmouth.certificate, previous)
         XCTAssertEqual(mudmouth.certificate?.derRepresentation, storage.local["certificate"])
         XCTAssertTrue(mudmouth.isCAIdentityValid)
     }
 
-    func testPartialWriteRollsBackToPreviousIdentity() throws {
-        let mudmouth = makeMudmouth()
+    func testPartialWriteRollsBackToPreviousIdentity() async throws {
+        let mudmouth = await makeMudmouth()
         let certificate = try XCTUnwrap(mudmouth.certificate)
         let stored = storage.local
         storage.failingWriteKey = "certificate"
 
-        XCTAssertThrowsError(try mudmouth.regenerateCAKeyPair()) { error in
-            guard case CAIdentityError.storageWriteFailed = error else {
+        await assertRegenerationFails(mudmouth) { error in
+            guard case .storageWriteFailed = error else {
                 return XCTFail("Unexpected error: \(error)")
             }
         }
@@ -191,9 +197,10 @@ public final class CAIdentityStorageTests: XCTestCase {
         XCTAssertTrue(mudmouth.isCAIdentityValid)
     }
 
-    func testPartialWriteOnFirstLaunchLeavesNoOrphanKey() {
+    func testPartialWriteOnFirstLaunchLeavesNoOrphanKey() async {
         storage.failingWriteKey = "certificate"
-        XCTAssertNil(makeMudmouth().certificate)
+        let unloaded = await makeMudmouth()
+        XCTAssertNil(unloaded.certificate)
         XCTAssertTrue(storage.local.isEmpty)
     }
 
@@ -212,8 +219,11 @@ public final class CAIdentityStorageTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeMudmouth() -> Mudmouth {
-        .init(storage: storage, observeLifecycle: false)
+    /// Not loaded by the initializer, see `CAIdentityLoadingTests`.
+    private func makeMudmouth(permittedDNSDomains: [String] = []) async -> Mudmouth {
+        let mudmouth = Mudmouth(storage: storage, permittedDNSDomains: permittedDNSDomains, observeLifecycle: false)
+        await mudmouth.reloadCAIdentity().value
+        return mudmouth
     }
 
     private func makeItems() throws -> [String: Data] {
@@ -222,6 +232,19 @@ public final class CAIdentityStorageTests: XCTestCase {
             "privateKey": key.derRepresentation,
             "certificate": Certificate(key).derRepresentation,
         ]
+    }
+
+    private func assertRegenerationFails(
+        _ mudmouth: Mudmouth, file: StaticString = #filePath, line: UInt = #line, _ check: (CAIdentityError) -> Void,
+    ) async {
+        do {
+            try await mudmouth.regenerateCAKeyPair()
+            XCTFail("The regeneration must fail", file: file, line: line)
+        } catch let error as CAIdentityError {
+            check(error)
+        } catch {
+            XCTFail("Unexpected error: \(error)", file: file, line: line)
+        }
     }
 
     private func assertMismatch(_ mudmouth: Mudmouth, file: StaticString = #filePath, line: UInt = #line) {

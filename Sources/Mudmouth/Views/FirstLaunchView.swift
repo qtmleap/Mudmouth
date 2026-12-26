@@ -265,6 +265,41 @@ extension FirstLaunchView {
         dismiss()
     }
 
+    // MARK: - Certificate
+
+    private func downloadCertificate() {
+        guard !isDownloading else { return }
+        isDownloading = true
+        let generation = downloadGeneration
+        // Callbacks from a page visit that has been left are ignored.
+        func isCurrent() -> Bool {
+            generation == downloadGeneration && selection == 3
+        }
+        func finish(_ message: String?) {
+            guard isCurrent() else { return }
+            isDownloading = false
+            guard isActive else { return }
+            if let message {
+                setupError = message
+            } else {
+                isPresented = true
+            }
+        }
+        Task { @MainActor in
+            do {
+                try CaptureAuthorization.requireConsent()
+                // The server reads the certificate from the Keychain, where the first load is what creates it.
+                _ = try await mudmouth.reloadCAIdentityIfNeeded().get()
+            } catch {
+                finish(error.localizedDescription)
+                return
+            }
+            // Leaving the page has already stopped the server, so it must not be started afterwards.
+            guard isCurrent() else { return }
+            CertificateDownloadLifecycle.start(proxy, completion: finish)
+        }
+    }
+
     // MARK: - Notifications
 
     private func refreshNotificationState() {
@@ -436,21 +471,7 @@ extension FirstLaunchView {
             case 2:
                 notificationControls
             case 3:
-                Button(action: {
-                    isDownloading = true
-                    let generation = downloadGeneration
-                    CertificateDownloadLifecycle.start(proxy) { message in
-                        // Ignore callbacks from a page visit that has been left.
-                        guard generation == downloadGeneration, selection == 3 else { return }
-                        isDownloading = false
-                        guard isActive else { return }
-                        if let message {
-                            setupError = message
-                        } else {
-                            isPresented = true
-                        }
-                    }
-                }, label: {
+                Button(action: downloadCertificate, label: {
                     actionLabel("BUTTON_DOWNLOAD_PROFILE")
                 })
                 .buttonStyle(.borderedProminent)
@@ -631,7 +652,10 @@ extension FirstLaunchView {
                 refreshNotificationState()
             }
         }
-        .onAppear { isActive = true }
+        .onAppear {
+            isActive = true
+            mudmouth.refreshCertificateStatusIfAuthorized()
+        }
         .onDisappear(perform: {
             // Do not stop the server while Safari is still presented over this view.
             guard !isPresented else { return }

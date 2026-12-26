@@ -106,9 +106,7 @@ public struct ConfigurationView: View {
                 }, label: {
                     Label(NSLocalizedString("LABEL_CERTIFICATE_INFO", bundle: .module, comment: ""), systemImage: "key.fill")
                 })
-                Button(action: {
-                    isPresented.toggle()
-                }, label: {
+                Button(action: downloadCertificate, label: {
                     Label(NSLocalizedString("LABEL_DOWNLOAD_CERT", bundle: .module, comment: ""), systemImage: "square.and.arrow.down.fill")
                 })
                 Button(action: {
@@ -191,6 +189,22 @@ public struct ConfigurationView: View {
         })
         .navigationTitle(Text("TITLE_CONFIGURATION", bundle: .module))
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            manager.refreshCertificateStatusIfAuthorized()
+        }
+    }
+
+    private func downloadCertificate() {
+        Task { @MainActor in
+            do {
+                try CaptureAuthorization.requireConsent()
+                // The server reads the certificate from the Keychain, where the first load is what creates it.
+                _ = try await manager.reloadCAIdentityIfNeeded().get()
+                isPresented = true
+            } catch {
+                setupError = error.localizedDescription
+            }
+        }
     }
 }
 

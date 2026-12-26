@@ -32,10 +32,15 @@ public final class Mudmouth {
         }
     }
 
-    /// CA秘密鍵と証明書。Keychainを読み取れない場合はnilのまま保持し、新規生成はしない
-    private var caIdentity: CAIdentity?
-    /// 直近のCA読み込みエラー
-    public private(set) var caLoadError: CAIdentityError?
+    /// CA秘密鍵と証明書。必要になるまで読み込まない
+    /// NOTE: Keychainを読み取れない場合はnilのまま保持し、新規生成はしない
+    var caIdentity: CAIdentity?
+    /// 直近のCA読み込みエラー。まだ読み込んでいない場合はnil
+    public internal(set) var caLoadError: CAIdentityError?
+    /// 最後に始めたCAの読み込みか再生成。次の処理はこの完了を待つ
+    @ObservationIgnored var caIdentityWork: Task<CAIdentityResult, Never>?
+    /// 進行中のCAの読み込み
+    @ObservationIgnored var caIdentityLoad: Task<CAIdentityResult, Never>?
 
     /// CA証明書
     var certificate: Certificate? {
@@ -51,7 +56,7 @@ public final class Mudmouth {
     public nonisolated static let defaultPermittedDNSDomains: [String] = []
 
     public static let `default`: Mudmouth = .init()
-    private let caStore: CAIdentityStore
+    let caStore: CAIdentityStore
     private let port: Int = 16_836
     private let bundleIdentifier: String = "\(Bundle.main.bundleIdentifier!).packet-tunnel"
     let generator: UINotificationFeedbackGenerator = .init()
@@ -162,6 +167,8 @@ public final class Mudmouth {
         else {
             throw NSError(domain: "Mudmouth", code: 1, userInfo: [NSLocalizedDescriptionKey: NSLocalizedString("ERROR_VPN_NOT_SET_UP", bundle: .module, comment: "")])
         }
+        // 起動時には読み込まないので、ここで初めて読み込むことがある
+        await reloadCAIdentityIfNeeded()
         // キャプチャするドメインを指定して鍵を生成する
         let keyPair: KeyPair = try generateSiteKeyPair(hosts: options.targets(keyPath: \.capture))
         #if !targetEnvironment(simulator)
@@ -194,7 +201,7 @@ public final class Mudmouth {
     /// NOTE: 信頼されていないCAで開始すると、対象ホストへの通信がすべて失敗する
     /// NOTE: 待っている間に別の確認が始まっても、自分で確認した結果で判断する
     func requireTrustedCertificate() async throws {
-        let checked = certificate
+        let checked = try? await reloadCAIdentityIfNeeded().get().certificate
         let status = await refreshCertificateStatus().value
         // 待っている間にCAが再生成された場合、開始に使う証明書は古いCAで発行したものになる
         guard status.isTrusted, certificate == checked else {
@@ -202,18 +209,24 @@ public final class Mudmouth {
         }
     }
 
-    /// CA証明書の状態を確認し直す。評価はメインスレッドの外で行い、終わるまでは現在の値を維持する
+    /// CA証明書の状態を確認し直す。CAをまだ読み込んでいなければ先に読み込む
+    /// 読み込みと評価はメインスレッドの外で行い、終わるまでは現在の値を維持する
     /// - Returns: この確認の結果。後から始まった確認がある場合、`isVerified`と`isTrusted`には反映されない
     @discardableResult
     func refreshCertificateStatus() -> Task<CertificateStatus, Never> {
         certificateStatusGeneration += 1
         let generation = certificateStatusGeneration
-        guard let caIdentity else {
-            updateCertificateStatus(.init())
-            return Task { .init() }
-        }
+        // 待っている間に再生成されても、確認を始めた時点のCAを評価する
+        let current = caIdentity
         return Task { [evaluateCertificateStatus] in
-            let status = await Task.detached(priority: .userInitiated) { await evaluateCertificateStatus(caIdentity) }.value
+            var identity = current
+            if identity == nil {
+                identity = try? await reloadCAIdentityIfNeeded().get()
+            }
+            var status = CertificateStatus()
+            if let identity {
+                status = await Task.detached(priority: .userInitiated) { await evaluateCertificateStatus(identity) }.value
+            }
             if generation == certificateStatusGeneration {
                 updateCertificateStatus(status)
             }
@@ -221,7 +234,15 @@ public final class Mudmouth {
         }
     }
 
-    private func updateCertificateStatus(_ status: CertificateStatus) {
+    /// 利用者の操作によらない確認。起動時や同意画面の表示中にも呼ばれるので、同意前にCAを読み込んだり生成したりしない
+    /// NOTE: アプリがアクティブになった後に同意することもあるので、設定画面の表示時にも呼ぶこと
+    func refreshCertificateStatusIfAuthorized() {
+        if caIdentity != nil || CaptureAuthorization.isGranted {
+            refreshCertificateStatus()
+        }
+    }
+
+    func updateCertificateStatus(_ status: CertificateStatus) {
         // 同じ値の代入で画面を再描画させない
         if isVerified != status.isVerified {
             isVerified = status.isVerified
@@ -236,37 +257,6 @@ public final class Mudmouth {
     /// - Parameter contentId: <#contentId description#>
     public func openURL(_ contentId: ContentId) {
         UIApplication.shared.open(URL(unsafeString: "com.nintendo.znca://znca/game/\(contentId.rawValue)"))
-    }
-
-    /// CA証明書を再生成する。失敗した場合は現在のCAを維持する
-    func regenerateCAKeyPair() throws {
-        try updateCAIdentity(caStore.regenerate())
-        // 以前のCAの状態を新しいCAのものとして見せない
-        updateCertificateStatus(.init())
-        refreshCertificateStatus()
-    }
-
-    /// CA証明書を読み込む。保存項目が一つも存在しない場合だけ新規生成する
-    func reloadCAIdentity() {
-        do {
-            try updateCAIdentity(caStore.loadOrCreate())
-        } catch {
-            SwiftyLogger.error("Failed to load CA identity: \(error)")
-            caIdentity = nil
-            caLoadError = error
-        }
-    }
-
-    /// 端末ロック中などで読み込めていなかった場合だけ再読み込みする
-    func reloadCAIdentityIfNeeded() {
-        if caIdentity == nil {
-            reloadCAIdentity()
-        }
-    }
-
-    private func updateCAIdentity(_ identity: CAIdentity) {
-        caIdentity = identity
-        caLoadError = nil
     }
 
     /// サイト用の証明書を発行する
@@ -301,7 +291,6 @@ public final class Mudmouth {
         self.loadManagers = loadManagers
         self.evaluateCertificateStatus = evaluateCertificateStatus
         caStore = .init(storage: storage, permittedDNSDomains: permittedDNSDomains)
-        reloadCAIdentity()
         guard observeLifecycle else {
             return
         }
@@ -354,9 +343,8 @@ public final class Mudmouth {
     @objc
     private func didBecomeActiveNotification() {
         SwiftyLogger.debug("Interceptor: DidBecomeActiveNotification")
-        reloadCAIdentityIfNeeded()
         isAPPInstalled = getAppInstalled()
-        refreshCertificateStatus()
+        refreshCertificateStatusIfAuthorized()
         Task(priority: .background, operation: {
             self.isAuthorized = try await getAuthorized()
             // VPN設定を読み込んでマネージャをロードする

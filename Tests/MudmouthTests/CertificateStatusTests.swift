@@ -81,7 +81,7 @@ public final class CertificateStatusTests: XCTestCase {
         let mudmouth = makeMudmouth(evaluator)
         let previous = mudmouth.refreshCertificateStatus()
         try await waitForEvaluations(1, of: evaluator)
-        try mudmouth.regenerateCAKeyPair()
+        try await mudmouth.regenerateCAKeyPair()
         try await waitForEvaluations(2, of: evaluator)
         evaluator.finish(0, isVerified: true, isTrusted: true)
         _ = await previous.value
@@ -95,7 +95,7 @@ public final class CertificateStatusTests: XCTestCase {
         XCTAssertFalse(mudmouth.isTrusted)
 
         // Known at once, without waiting for the new one.
-        try mudmouth.regenerateCAKeyPair()
+        try await mudmouth.regenerateCAKeyPair()
         XCTAssertFalse(mudmouth.isVerified)
         try await waitForEvaluations(3, of: evaluator)
         evaluator.finish(2, isVerified: false, isTrusted: false)

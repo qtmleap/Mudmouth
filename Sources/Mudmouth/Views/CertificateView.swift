@@ -76,6 +76,7 @@ private struct CertificateDetail: View {
 public struct CertificateView: View {
     @Environment(Mudmouth.self) private var manager
     @State private var isPresented: Bool = false
+    @State private var isRegenerating = false
     @State private var regenerationError: String?
 
     public init() {}
@@ -84,11 +85,16 @@ public struct CertificateView: View {
         Form(content: {
             if let certificate = manager.certificate {
                 CertificateDetail(certificate: certificate)
+            } else if manager.caLoadError == nil {
+                // Loaded when this view appears.
+                ProgressView()
+                    .frame(maxWidth: .infinity)
             } else {
                 Section(content: {
                     Text((manager.caLoadError ?? .caUnavailable).localizedDescription)
                     Button(action: {
-                        manager.reloadCAIdentity()
+                        // Loads the certificate first, because there is none.
+                        manager.refreshCertificateStatus()
                     }, label: {
                         Text("BUTTON_RELOAD_CERTIFICATE", bundle: .module)
                     })
@@ -100,17 +106,12 @@ public struct CertificateView: View {
                 }, label: {
                     Text("GENERATE_NEW_CERTIFICATE", bundle: .module)
                 })
+                .disabled(isRegenerating)
                 .confirmationDialog(NSLocalizedString("DIALOG_REGENERATE_CERTIFICATE_TITLE", bundle: .module, comment: ""), isPresented: $isPresented, titleVisibility: .visible, actions: {
                     Button(role: .cancel, action: {}, label: {
                         Text("ACTION_CANCEL", bundle: .module)
                     })
-                    Button(role: .destructive, action: {
-                        do {
-                            try manager.regenerateCAKeyPair()
-                        } catch {
-                            regenerationError = error.localizedDescription
-                        }
-                    }, label: {
+                    Button(role: .destructive, action: regenerate, label: {
                         Text("ACTION_REVOKE_CERTIFICATE", bundle: .module)
                     })
                 })
@@ -123,6 +124,22 @@ public struct CertificateView: View {
         .alert(Text("TITLE_CERTIFICATE_REGENERATION_ERROR", bundle: .module), isPresented: isRegenerationErrorPresented, actions: {}, message: {
             Text(regenerationError ?? "")
         })
+        .onAppear {
+            manager.refreshCertificateStatus()
+        }
+    }
+
+    private func regenerate() {
+        guard !isRegenerating else { return }
+        isRegenerating = true
+        Task { @MainActor in
+            defer { isRegenerating = false }
+            do {
+                try await manager.regenerateCAKeyPair()
+            } catch {
+                regenerationError = error.localizedDescription
+            }
+        }
     }
 
     private var isRegenerationErrorPresented: Binding<Bool> {

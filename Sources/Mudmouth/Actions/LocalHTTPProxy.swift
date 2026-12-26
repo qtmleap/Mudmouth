@@ -11,6 +11,7 @@ import NIOCore
 import NIOHTTP1
 import NIOPosix
 import NIOSSL
+import os
 
 /// Tracks listener and accepted channels under one lock so stop also cancels an in-flight bind.
 final class LocalProxyChannels: @unchecked Sendable {
@@ -24,11 +25,19 @@ final class LocalProxyChannels: @unchecked Sendable {
 
     enum Failure: Error { case invalidOptions, alreadyRunning }
 
-    func begin() -> Int? {
+    /// What belongs to one run and to no other. Taken out as a whole, so that the end of a run cannot reach the next one.
+    struct Run {
+        var channels: [Channel] = []
+        var stores: RecordStoreProvider?
+    }
+
+    /// - Parameter stores: Where the exchanges of this run are kept, returned by `end(generation:)`.
+    func begin(stores: RecordStoreProvider? = nil) -> Int? {
         lock.withLock {
             guard !running else { return nil }
             running = true
             generation += 1
+            self.stores = stores
             return generation
         }
     }
@@ -48,15 +57,22 @@ final class LocalProxyChannels: @unchecked Sendable {
     }
 
     func stop(generation expected: Int? = nil) -> [Channel] {
+        end(generation: expected).channels
+    }
+
+    /// Ends the current run, or only the one of `generation`. Another run may begin as soon as this returns.
+    func end(generation expected: Int? = nil) -> Run {
         lock.withLock {
             if let expected, expected != generation {
-                return []
+                return .init()
             }
             running = false
             generation += 1
-            let closing = Array(channels.values)
-            channels.removeAll()
-            return closing
+            defer {
+                channels.removeAll()
+                stores = nil
+            }
+            return .init(channels: Array(channels.values), stores: stores)
         }
     }
 
@@ -67,6 +83,7 @@ final class LocalProxyChannels: @unchecked Sendable {
     private var generation = 0
     private var running = false
     private var channels: [ObjectIdentifier: Channel] = [:]
+    private var stores: RecordStoreProvider?
 
     private func remove(_ channel: Channel) {
         lock.withLock { _ = channels.removeValue(forKey: ObjectIdentifier(channel)) }
@@ -96,11 +113,14 @@ final class CaptureConsentHandler: ChannelInboundHandler {
 final class LocalHTTPProxy: @unchecked Sendable {
     // MARK: Lifecycle
 
+    /// - Parameter didRequestClose: Runs while a stop waits for its connections to close, so tests can hold it there.
     init(
         group: EventLoopGroup,
         isConsentGranted: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
+        didRequestClose: @escaping @Sendable () async -> Void = {},
     ) {
         self.group = group
+        self.didRequestClose = didRequestClose
         self.isConsentGranted = isConsentGranted
         channels = LocalProxyChannels(isConsentGranted: isConsentGranted)
     }
@@ -108,18 +128,20 @@ final class LocalHTTPProxy: @unchecked Sendable {
     // MARK: Internal
 
     /// Binds `127.0.0.1:port`; pass `0` to let the system pick and read it from the returned channel.
+    /// - Parameter stores: Drained by the `stop()` that ends this run, and by no other. Not when the start itself fails.
     /// - Parameter observerFactory: Called when a connection was accepted, so its authority has no host before the CONNECT.
     func start(
         port: Int = 6836,
         allowedHosts: Set<String>,
         serverContext: NIOSSLContext,
         processor: (any HTTPPluginProcessing)? = nil,
+        stores: RecordStoreProvider? = nil,
         observerFactory: @escaping (HTTPHookAuthority) -> (any HTTPExchangeObserving)? = { _ in nil },
         upstream: HTTPProxyUpstream = .init(),
         hooks: HTTPHookConfiguration = .init(),
     ) async throws -> Channel {
         guard isConsentGranted() else { throw CaptureAuthorization.Failure.consentRequired }
-        guard let generation = channels.begin() else { throw LocalProxyChannels.Failure.alreadyRunning }
+        guard let generation = channels.begin(stores: stores) else { throw LocalProxyChannels.Failure.alreadyRunning }
         let channels = channels
         let isConsentGranted = isConsentGranted
         // Only ever invoked on the child's event loop, one call per accepted connection.
@@ -176,14 +198,27 @@ final class LocalHTTPProxy: @unchecked Sendable {
         }
     }
 
-    /// Closes the listener and every accepted connection (which also closes paired upstreams).
+    /// Closes the listener and every accepted connection (which also closes paired upstreams), then drains the stores of the
+    /// same run. A run that begins meanwhile is not affected. Also waits for a run that another call is still ending.
     func stop() async {
-        await abort(channels.stop())
+        let task = ending.withLock { ending in
+            // Before anything is awaited: from here on, the channels and stores of the next run may be registered.
+            let run = channels.end()
+            let previous = ending
+            let task = Task {
+                await abort(run.channels, didRequestClose: didRequestClose)
+                await run.stores?.drain()
+                await previous?.value
+            }
+            ending = task
+            return task
+        }
+        await task.value
     }
 
     // MARK: Private
 
-    private func abort(_ channels: [Channel]) async {
+    private func abort(_ channels: [Channel], didRequestClose: () async -> Void = {}) async {
         // Administrative shutdown must not wait for graceful response draining.
         // Queue every abort before awaiting any one channel, including listeners
         // and children whose HTTP pipeline has not finished initialization yet.
@@ -199,6 +234,7 @@ final class LocalHTTPProxy: @unchecked Sendable {
                 }
             }.flatMap { channel.closeFuture }
         }
+        await didRequestClose()
         for result in closing {
             try? await result.get()
         }
@@ -206,5 +242,8 @@ final class LocalHTTPProxy: @unchecked Sendable {
 
     private let group: EventLoopGroup
     private let isConsentGranted: @Sendable () -> Bool
+    private let didRequestClose: @Sendable () async -> Void
     private let channels: LocalProxyChannels
+    /// The latest stop, which may still be closing or draining its run.
+    private let ending = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 }

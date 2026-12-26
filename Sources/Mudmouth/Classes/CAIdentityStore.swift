@@ -58,8 +58,22 @@ struct CAIdentityStore: Sendable {
     static let privateKeyKey = "privateKey"
     static let certificateKey = "certificate"
 
+    /// NOTE: 複数の`Mudmouth`が同じKeychainを使うので、同時に生成しないように全体で一つにする
+    private static let queue = DispatchQueue(label: "jp.qleap.mudmouth.ca-identity", qos: .userInitiated)
+
     let storage: any CAIdentityStorage
     let permittedDNSDomains: [String]
+
+    /// Keychainの応答を待つ間も呼び出し元のスレッドを止めずに実行する
+    func perform(
+        _ work: @escaping @Sendable (Self) throws(CAIdentityError) -> CAIdentity,
+    ) async -> Result<CAIdentity, CAIdentityError> {
+        await withCheckedContinuation { continuation in
+            Self.queue.async {
+                continuation.resume(returning: Result { () throws(CAIdentityError) in try work(self) })
+            }
+        }
+    }
 
     func loadOrCreate() throws(CAIdentityError) -> CAIdentity {
         if let identity = try load(using: storage.readData(forKey:)) {

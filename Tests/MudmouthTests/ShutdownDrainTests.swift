@@ -8,6 +8,7 @@
 import Foundation
 @testable import Mudmouth
 import NIOHTTP1
+import NIOPosix
 import os
 import SwiftData
 import XCTest
@@ -132,6 +133,89 @@ public final class ShutdownDrainTests: XCTestCase {
         await rig.stores.drain(timeout: 60)
         XCTAssertLessThan(start.duration(to: .now), .seconds(10))
         XCTAssertNil(ProxyRecorder.lastRecordingError(in: rig.defaults))
+    }
+
+    // MARK: - Overlapping runs
+
+    /// A replacement run may begin while the previous one still waits for its connections to close.
+    func testTheEndOfARunDoesNotDrainTheRunThatReplacedIt() async throws {
+        let (first, second) = try (makeRig(), makeRig())
+        let context = try TLSHandshakeFailureTests.Identity().serverContext
+        let (isClosing, mayFinish) = (TestFlag(false), TestFlag(false))
+        let proxy = LocalHTTPProxy(group: MultiThreadedEventLoopGroup.singleton, isConsentGranted: { true }, didRequestClose: {
+            // Only the first run is held.
+            guard !isClosing.isOn else { return }
+            isClosing.isOn = true
+            while !mayFinish.isOn {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        })
+        _ = try await proxy.start(port: 0, allowedHosts: [host], serverContext: context, stores: first.stores)
+        exchange("/first", with: first.makeRecorder())
+
+        let isStopped = TestFlag(false)
+        let stop = Task {
+            await proxy.stop()
+            isStopped.isOn = true
+        }
+        try await wait { isClosing.isOn }
+        let listener = try await proxy.start(port: 0, allowedHosts: [host], serverContext: context, stores: second.stores)
+        let recorder = second.makeRecorder()
+        exchange("/during", with: recorder)
+        XCTAssertFalse(isStopped.isOn)
+        mayFinish.isOn = true
+        await stop.value
+
+        // The first run has ended for good, and what it had captured is written.
+        XCTAssertEqual(try first.paths(), ["/first"])
+        exchange("/late", with: first.makeRecorder())
+        try await wait { first.stores.budget.pendingExchanges == 0 }
+        XCTAssertEqual(try first.paths(), ["/first"])
+        // The second one is untouched: it still accepts connections and exchanges.
+        XCTAssertTrue(listener.isActive)
+        exchange("/after", with: recorder)
+        try await wait { second.stores.budget.pendingExchanges == 0 }
+        XCTAssertEqual(try second.paths(), ["/during", "/after"])
+        XCTAssertEqual(ProxyRecorder.droppedExchangeSummary(in: second.defaults).count, 0)
+        XCTAssertNil(ProxyRecorder.lastRecordingError(in: second.defaults))
+
+        // Until it is stopped itself.
+        await proxy.stop()
+        XCTAssertFalse(listener.isActive)
+        exchange("/late", with: recorder)
+        try await wait { second.stores.budget.pendingExchanges == 0 }
+        XCTAssertEqual(try second.paths(), ["/during", "/after"])
+        XCTAssertEqual(ProxyRecorder.droppedExchangeSummary(in: second.defaults).count, 1)
+    }
+
+    /// The process may end as soon as any of them returns.
+    func testASecondStopWaitsForTheRunThatIsStillEnding() async throws {
+        let rig = try makeRig()
+        let context = try TLSHandshakeFailureTests.Identity().serverContext
+        let (isClosing, mayFinish, isSecondDone) = (TestFlag(false), TestFlag(false), TestFlag(false))
+        let proxy = LocalHTTPProxy(group: MultiThreadedEventLoopGroup.singleton, isConsentGranted: { true }, didRequestClose: {
+            guard !isClosing.isOn else { return }
+            isClosing.isOn = true
+            while !mayFinish.isOn {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        })
+        _ = try await proxy.start(port: 0, allowedHosts: [host], serverContext: context, stores: rig.stores)
+        let first = Task { await proxy.stop() }
+        try await wait { isClosing.isOn }
+        // Captured before the last connection is closed.
+        exchange("/last", with: rig.makeRecorder())
+        let second = Task {
+            await proxy.stop()
+            isSecondDone.isOn = true
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(isSecondDone.isOn)
+        mayFinish.isOn = true
+        await second.value
+        XCTAssertEqual(try rig.paths(), ["/last"])
+        XCTAssertEqual(ProxyRecorder.droppedExchangeSummary(in: rig.defaults).count, 0)
+        await first.value
     }
 
     // MARK: - Helpers
