@@ -25,10 +25,9 @@ public final class RecordingHealthTests: XCTestCase {
 
     func testOverloadDropsTheIncomingExchangeAndStaysVisible() async throws {
         let (defaults, container) = try (makeDefaults(), makeContainer())
-        let stores = RecordStoreProvider(defaults: defaults, open: { container })
+        let stores = RecordStoreProvider(defaults: defaults, open: { container }, budget: .init(maxExchanges: 32))
         // The limit is shared, although every connection has its own recorder.
         let recorders = (0 ..< 2).map { _ in ProxyRecorder(options: [option(host)], stores: stores) { true } }
-        XCTAssertEqual(RecordingBudget.maxExchanges, 32)
         // Nothing is saved until the queue is resumed.
         let queue = try XCTUnwrap(stores.storeOrFlag()).writer.queue
         queue.suspend()

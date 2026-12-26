@@ -42,7 +42,9 @@ public final class SaveBatchTests: XCTestCase {
     /// The real limits of a tunnel. One transaction for each exchange could not keep up with this.
     func testNothingIsDroppedInABurstAtTheHostLimit() async throws {
         let rig = try makeRig(records: ProxyRecorder.maxRecordsPerHost)
-        let stores = RecordStoreProvider(defaults: rig.defaults, open: { [container = rig.container] in container }, lockURL: rig.lockURL)
+        let stores = RecordStoreProvider(
+            defaults: rig.defaults, open: { [container = rig.container] in container }, lockURL: rig.lockURL, epochURL: rig.epochURL,
+        )
         let recorder = ProxyRecorder(options: [.init(host: host, paths: [], notify: false)], stores: stores) { true }
         for index in 0 ..< 64 {
             recorder.requestHead(requestHead("/\(index)"))
@@ -54,6 +56,9 @@ public final class SaveBatchTests: XCTestCase {
         for _ in 0 ..< 1_000 where stores.budget.pendingExchanges > 0 {
             try await Task.sleep(for: .milliseconds(10))
         }
+        let error = ProxyRecorder.lastRecordingError(in: rig.defaults)
+        let dropped = ProxyRecorder.droppedExchangeSummary(in: rig.defaults).count
+        XCTAssertNil(error, "\(error ?? "") after \(dropped) dropped exchanges")
         XCTAssertEqual(stores.budget.pendingExchanges, 0)
         XCTAssertEqual(stores.budget.retainedBytes, 0)
         try assertHostIsAtItsLimit(in: rig, newest: 64)

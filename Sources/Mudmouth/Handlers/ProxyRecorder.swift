@@ -37,6 +37,9 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     private struct PendingRecord {
         var message: HTTP.MessageContainer
         let reservation: RecordingBudget.Reservation
+        /// Read when the request arrived. Erasing the history from then on covers the exchange too, even while its response
+        /// or the end of it is still on the way.
+        let epoch: Result<String, any Error>
         /// A part of a body did not fit into the budget. Such an exchange is counted only once.
         var isIncomplete = false
     }
@@ -77,7 +80,7 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
             dropExchange()
             return
         }
-        queues.append(.init(message: .init(request: request), reservation: reservation))
+        queues.append(.init(message: .init(request: request), reservation: reservation, epoch: stores.captureEpoch()))
     }
 
     public func requestBody(_ buffer: ByteBuffer) {
@@ -175,7 +178,9 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
         }
         // Read now, because the messages belong to the context of the store once they are saved.
         let requestPath = message.request.path
-        store.enqueue(message, isCounted: pending.isIncomplete, isConsentGranted: isConsentGranted) { [isConsentGranted, stores] recordID in
+        store.enqueue(
+            message, capturedEpoch: pending.epoch, isCounted: pending.isIncomplete, isConsentGranted: isConsentGranted,
+        ) { [isConsentGranted, stores] recordID in
             reservation.release()
             // Saving cleared the error, but this exchange was already waiting when a later one was dropped.
             if stores.budget.hasRefused(since: reservation), Self.lastRecordingError(in: stores.defaults) == nil {

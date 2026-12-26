@@ -7,6 +7,9 @@
 
 import Foundation
 @testable import Mudmouth
+import NIOCore
+import NIOEmbedded
+import NIOHTTP1
 import os
 import SwiftData
 import XCTest
@@ -154,6 +157,37 @@ public final class HistoryErasureEpochTests: XCTestCase {
         }
     }
 
+    /// The exchange is buffered by the recorder when the history is erased: its response has not arrived yet, or the end of
+    /// it is still being written. The store only gets to know it afterwards.
+    func testAnExchangeStillBufferedByTheRecorderIsCoveredByAnErasure() throws {
+        for isAnswered in [false, true] {
+            let rig = try makeRig()
+            let recorder = rig.makeRecorder()
+            let written = EmbeddedEventLoop().makePromise(of: Void.self)
+            recorder.requestHead(requestHead("/erased"))
+            if isAnswered {
+                recorder.responseHead(.init(version: .http1_1, status: .ok))
+                recorder.responseEnd(written: written.futureResult)
+            }
+            try HistoryErasureEpoch.advance(epochURL: rig.epochURL)
+            if !isAnswered {
+                recorder.responseHead(.init(version: .http1_1, status: .ok))
+                recorder.responseEnd(written: written.futureResult)
+            }
+            written.succeed(())
+            XCTAssertFalse(rig.store.hasPendingChanges)
+            XCTAssertEqual(try rig.paths(), [], "\(isAnswered)")
+            assertNothingWasLost(in: rig)
+
+            recorder.requestHead(requestHead("/new"))
+            recorder.responseHead(.init(version: .http1_1, status: .ok))
+            recorder.responseEnd()
+            XCTAssertFalse(rig.store.hasPendingChanges)
+            XCTAssertEqual(try rig.paths(), ["/new"], "\(isAnswered)")
+            assertNothingWasLost(in: rig)
+        }
+    }
+
     // MARK: - Damaged file
 
     func testNothingIsSavedWhileTheEpochIsUnknown() throws {
@@ -237,6 +271,14 @@ public final class HistoryErasureEpochTests: XCTestCase {
         let epochURL: URL
         let store: RecordStore
 
+        /// Its store is another one than `store`, but uses the same queue and files.
+        func makeRecorder() -> ProxyRecorder {
+            let stores = RecordStoreProvider(
+                defaults: defaults, open: { [container] in container }, lockURL: lockURL, epochURL: epochURL,
+            )
+            return .init(options: [.init(host: "example.com", paths: [], notify: false)], stores: stores) { true }
+        }
+
         func paths() throws -> [String] {
             try container.makeContext().fetch(FetchDescriptor<Record>(sortBy: [SortDescriptor(\.capturedAt)])).map(\.path)
         }
@@ -282,9 +324,13 @@ public final class HistoryErasureEpochTests: XCTestCase {
         return .init(defaults: defaults, container: container, lockURL: lockURL, epochURL: epochURL, store: store)
     }
 
+    private func requestHead(_ path: String) -> HTTPRequestHead {
+        .init(version: .http1_1, method: .GET, uri: path, headers: ["Host": "example.com"])
+    }
+
     private func message(_ path: String) -> HTTP.MessageContainer {
         .init(
-            request: .init(head: .init(version: .http1_1, method: .GET, uri: path, headers: ["Host": "example.com"])),
+            request: .init(head: requestHead(path)),
             response: .init(head: .init(version: .http1_1, status: .ok)),
         )
     }

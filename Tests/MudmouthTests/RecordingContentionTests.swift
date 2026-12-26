@@ -87,15 +87,16 @@ public final class RecordingContentionTests: XCTestCase {
     // MARK: - Contention
 
     func testQueuedSavesShareOneWaitAndTheMainActorStaysResponsive() async throws {
-        let rig = try makeRig(lockTimeout: 1)
+        let count = 32
+        let rig = try makeRig(lockTimeout: 1, budget: .init(maxExchanges: count))
         let lock = try takeLock(at: rig.lockURL)
         defer { close(lock) }
         let recorder = rig.makeRecorder { true }
         let start = ContinuousClock.now
-        for index in 0 ..< RecordingBudget.maxExchanges {
+        for index in 0 ..< count {
             exchange("/\(index)", with: recorder)
         }
-        XCTAssertEqual(rig.stores.budget.pendingExchanges, 32)
+        XCTAssertEqual(rig.stores.budget.pendingExchanges, count)
         let longestPause = try await longestMainActorPause { rig.stores.budget.pendingExchanges > 0 }
         let elapsed = start.duration(to: .now)
 
@@ -103,7 +104,7 @@ public final class RecordingContentionTests: XCTestCase {
         // One after the other they would have taken 32 seconds.
         XCTAssertLessThan(elapsed, .seconds(10))
         XCTAssertLessThan(longestPause, .milliseconds(500))
-        XCTAssertEqual(ProxyRecorder.droppedExchangeSummary(in: rig.defaults).count, 32)
+        XCTAssertEqual(ProxyRecorder.droppedExchangeSummary(in: rig.defaults).count, count)
         XCTAssertEqual(ProxyRecorder.lastRecordingError(in: rig.defaults), "save_failed")
         XCTAssertEqual(rig.stores.budget.retainedBytes, 0)
 

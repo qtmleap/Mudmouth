@@ -28,6 +28,7 @@ final class RecordStoreProvider: Sendable {
     nonisolated(unsafe) let defaults: UserDefaults
     let failures: CaptureFailureLog
     private let state: OSAllocatedUnfairLock<State>
+    private let epochURL: URL?
     private let openStore: @Sendable () -> RecordStore?
     private let now: @Sendable () -> ContinuousClock.Instant
 
@@ -40,7 +41,9 @@ final class RecordStoreProvider: Sendable {
         failures: CaptureFailureLog = .shared,
         lockURL: URL? = nil,
         lockTimeout: TimeInterval = RecordStore.defaultLockTimeout,
+        epochURL: URL? = nil,
     ) {
+        self.epochURL = epochURL
         self.failures = failures
         // Hosts that failed before the failures moved to their own file must not stay behind unseen.
         defaults.removeObject(forKey: ProxyRecorder.legacyFailuresKey)
@@ -48,7 +51,9 @@ final class RecordStoreProvider: Sendable {
         self.defaults = defaults
         self.now = now
         nonisolated(unsafe) let defaults = defaults
-        openStore = { RecordStore.shared(defaults: defaults, lockURL: lockURL, lockTimeout: lockTimeout, open: open) }
+        openStore = {
+            RecordStore.shared(defaults: defaults, lockURL: lockURL, lockTimeout: lockTimeout, epochURL: epochURL, open: open)
+        }
         let store = openStore()
         state = .init(initialState: State(store: store, retryAt: now() + Self.retryInterval))
     }
@@ -74,6 +79,12 @@ final class RecordStoreProvider: Sendable {
             ProxyRecorder.flagLostExchange(.storeUnavailable, in: defaults)
         }
         return isRecordable
+    }
+
+    /// The epoch of the history for an exchange that begins now, from the file the store compares it with. Also works while
+    /// the store is still being opened. Only reads that small file, unless it is missing.
+    func captureEpoch() -> Result<String, any Error> {
+        Result { try HistoryErasureEpoch.ensureCurrent(epochURL: epochURL) }
     }
 
     /// The store for a finished exchange. Without one the exchange is lost, which is flagged and counted.

@@ -21,7 +21,7 @@ public final class RecordingBudgetTests: XCTestCase {
 
     func testBudgetLimitsBytesAndSlotsAndIsReleasedOnce() {
         XCTAssertEqual(RecordingBudget.maxBytes, 16_777_216)
-        let budget = RecordingBudget(maxExchanges: 1, maxBytes: 100)
+        let budget = RecordingBudget(maxExchanges: 1, maxBytes: 100, exchangeOverhead: 0)
         let (first, second) = (budget.makeReservation(), budget.makeReservation())
         XCTAssertTrue(first.add(bytes: 40))
         XCTAssertTrue(first.add(bytes: 20))
@@ -37,6 +37,25 @@ public final class RecordingBudgetTests: XCTestCase {
         XCTAssertEqual(budget.retainedBytes, 40)
         XCTAssertEqual(budget.pendingExchanges, 0)
         second.release()
+        XCTAssertEqual(budget.retainedBytes, 0)
+    }
+
+    func testEveryExchangeIsChargedForItsOverheadOnce() {
+        XCTAssertEqual(RecordingBudget.maxExchanges, 256)
+        XCTAssertEqual(RecordingBudget.exchangeOverhead, 2_048)
+        let budget = RecordingBudget(maxBytes: 3 * 2_048)
+        let reservations = (0 ..< 3).map { _ in budget.makeReservation() }
+        XCTAssertEqual(budget.retainedBytes, 0)
+        XCTAssertTrue(reservations[0].add(bytes: 1))
+        XCTAssertTrue(reservations[0].add(bytes: 1))
+        XCTAssertTrue(reservations[1].add(bytes: 1))
+        XCTAssertEqual(budget.retainedBytes, 2 * 2_048 + 3)
+        // The overhead does not fit any more, however small the exchange is. A refused one is not charged.
+        XCTAssertFalse(reservations[2].add(bytes: 1))
+        XCTAssertEqual(budget.retainedBytes, 2 * 2_048 + 3)
+        reservations[0].release()
+        XCTAssertTrue(reservations[2].add(bytes: 1))
+        reservations.forEach { $0.release() }
         XCTAssertEqual(budget.retainedBytes, 0)
     }
 
@@ -199,7 +218,9 @@ public final class RecordingBudgetTests: XCTestCase {
         let defaults = try makeDefaults()
         let configuration = ModelConfiguration(isStoredInMemoryOnly: true, groupContainer: .none, cloudKitDatabase: .none)
         let container = try ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
-        let stores = RecordStoreProvider(defaults: defaults, open: { container }, budget: .init(maxBytes: maxBytes))
+        // Without the overhead, so that the tests can count the bytes they record.
+        let budget = RecordingBudget(maxBytes: maxBytes, exchangeOverhead: 0)
+        let stores = RecordStoreProvider(defaults: defaults, open: { container }, budget: budget)
         // No failure is kept, because the tests only report hosts that are not captured.
         let host = host
         return .init(defaults: defaults, container: container, stores: stores) {

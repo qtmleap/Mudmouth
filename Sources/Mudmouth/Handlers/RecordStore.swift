@@ -101,17 +101,19 @@ final class RecordStore: @unchecked Sendable {
     }
 
     /// Saves one exchange after the ones enqueued before, without blocking the caller. `completion` runs on the queue.
-    /// Once the store is drained, the exchange is lost, which is flagged and counted. The caller only reads the small file
-    /// of the epoch, without a lock: an erasure of the history before the exchange is saved still covers it. The file is
-    /// written only when it is missing.
+    /// Once the store is drained, the exchange is lost, which is flagged and counted.
+    /// - Parameter capturedEpoch: The epoch of the history when the exchange was captured. An erasure of the history between
+    ///   then and the save covers the exchange. If omitted, the exchange counts as captured now: the caller then reads the
+    ///   small file of the epoch, without a lock, and writes it only when it is missing.
     func enqueue(
         _ message: HTTP.MessageContainer,
+        capturedEpoch: Result<String, any Error>? = nil,
         isCounted: Bool = false,
         isConsentGranted: @escaping @Sendable () -> Bool,
         completion: @escaping @Sendable (UUID?) -> Void,
     ) {
         let notifier = HistoryChangeNotifier.shared
-        let epoch = Result { try HistoryErasureEpoch.ensureCurrent(epochURL: epochURL) }
+        let epoch = capturedEpoch ?? Result { try HistoryErasureEpoch.ensureCurrent(epochURL: epochURL) }
         let pending = PendingSaves.Save(
             message: message,
             epoch: epoch,
