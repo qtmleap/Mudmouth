@@ -94,7 +94,7 @@ public final class CaptureFailureEpochTests: XCTestCase {
         )
     }
 
-    /// The files of an earlier version can only be changed with the lock, which the event loop must not wait for.
+    /// The files of an earlier version can only be changed with the lock, which reading the latest clear does not wait for.
     func testAddingAnEpochToTheFilesOfAnEarlierVersionDoesNotWaitForTheLock() throws {
         let directory = try makeDirectory()
         let log = CaptureFailureLog(directory: directory)
@@ -152,7 +152,8 @@ public final class CaptureFailureEpochTests: XCTestCase {
             XCTAssertEqual(try log.latestClear(), buffered.latestClear)
             XCTAssertEqual(try log.read().clearEpoch, buffered.latestClear.clearEpoch)
             XCTAssertEqual(try log.read().failures.map(\.host), ["/stored"])
-            XCTAssertFalse(try log.append([.init(failure: failure("/unknown"), latestClear: .init(clearGeneration: 3))]))
+            // From before the epoch, and without knowing any.
+            XCTAssertFalse(try log.append([.init(failure: failure("/unknown"), latestClear: .init(clearGeneration: 3), instant: 0)]))
             XCTAssertTrue(try log.append([buffered]))
             XCTAssertEqual(try log.read().failures.map(\.host), ["/stored", "/buffered"])
 
@@ -192,7 +193,11 @@ public final class CaptureFailureEpochTests: XCTestCase {
                     XCTAssertNotNil(latest.clearEpoch, name)
                     XCTAssertNotEqual(latest.clearEpoch, started, name)
                     XCTAssertFalse(try log.append([buffered]), name)
-                    XCTAssertEqual(try log.read(), .init(clearGeneration: next, clearEpoch: latest.clearEpoch), name)
+                    XCTAssertNotNil(latest.startedAt, name)
+                    let cleared = CaptureFailureLog.Contents(
+                        clearGeneration: next, clearEpoch: latest.clearEpoch, clearStartedAt: latest.startedAt,
+                    )
+                    XCTAssertEqual(try log.read(), cleared, name)
 
                     XCTAssertTrue(try log.append(failure("/new")), name)
                     XCTAssertEqual(try log.read().failures.map(\.host), ["/new"], name)

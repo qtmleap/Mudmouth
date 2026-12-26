@@ -35,7 +35,7 @@ final class RecordStoreProvider: Sendable {
 
     /// Makes the first attempt immediately. A failure is flagged as the recording error. Blocks until the epoch of the history was
     /// read, so that nothing that arrives afterwards has to wait for it: create this before the proxy accepts connections, and not
-    /// on its event loop.
+    /// on its event loop. The latest clear of the failures is read in the background meanwhile.
     /// - Parameter epochs: Replaces the ones kept in the file at `epochURL`.
     init(
         defaults: UserDefaults = CaptureAuthorization.defaults,
@@ -48,6 +48,7 @@ final class RecordStoreProvider: Sendable {
         epochURL: URL? = nil,
         epochs: HistoryEpochCache? = nil,
     ) {
+        ProxyRecorder.prepareFailures(in: failures)
         let epochs = epochs ?? .init(storage: .init(epochURL: epochURL))
         self.epochs = epochs
         self.failures = failures

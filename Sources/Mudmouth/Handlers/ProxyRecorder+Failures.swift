@@ -33,7 +33,8 @@ public extension ProxyRecorder {
 extension ProxyRecorder {
     /// App Group defaults key where earlier versions kept the failures. It is only erased.
     static let legacyFailuresKey = "mudmouth.recording.recentFailures"
-    /// Failures are reported on the event loop forwarding traffic, which must not wait for the lock or write the log each time.
+    /// Failures are reported on the event loop forwarding traffic, which must not wait for the files or their lock, so
+    /// everything it needs them for happens here.
     static let failuresQueue = DispatchQueue(label: "jp.qleap.mudmouth.failures", qos: .utility)
 
     static func loadRecentFailures(in log: CaptureFailureLog) throws -> [CaptureFailure] {
@@ -44,12 +45,23 @@ extension ProxyRecorder {
         (try? loadRecentFailures(in: log)) ?? []
     }
 
-    /// The caller only reads the small marker file, without a lock: a clear of either process before the failure is written
-    /// still covers it, and one before it happened does not, see `CaptureFailureLog`. Only the first failure ever writes that
-    /// file, or adds an epoch to the files of an earlier version if the lock is free.
-    /// Failures that arrive before the flush ends are written by it, so a taken lock is never waited for once per failure.
+    /// Reads the latest clear in the background. A failure that happens before there is any cannot be told from one that was
+    /// erased, so call this before the proxy accepts connections.
+    static func prepareFailures(in log: CaptureFailureLog) {
+        guard log.pending.beginFlush() else { return }
+        scheduleFlush(of: log)
+    }
+
+    /// The caller only uses memory, because it is the event loop: a clear of either process before the failure is written still
+    /// covers it, and one before it happened does not, see `CaptureFailureLog`.
+    /// Failures that arrive before the flush ends are written by it, so neither a taken lock nor a disk that does not answer is
+    /// ever waited for once per failure.
     static func addFailure(_ failure: CaptureFailure, in log: CaptureFailureLog) {
-        guard log.pending.add(failure, latestClear: try? log.latestClear()) else { return }
+        guard log.pending.add(failure) else { return }
+        scheduleFlush(of: log)
+    }
+
+    private static func scheduleFlush(of log: CaptureFailureLog) {
         let notifier = HistoryChangeNotifier.shared
         failuresQueue.async { flushFailures(of: log, notifier: notifier) }
     }
@@ -60,17 +72,20 @@ extension ProxyRecorder {
         in log: CaptureFailureLog, lockDeadline: ContinuousClock.Instant, deadline: ContinuousClock.Instant,
     ) async {
         guard log.pending.isBusy else { return }
-        let notifier = HistoryChangeNotifier.shared
         // The log is shared with the other runs of the tunnel. One that is ending too keeps its own deadline, and one that
         // goes on must not be cut short afterwards.
         let drain = log.pending.beginDrain(until: lockDeadline)
         defer { log.pending.endDrain(drain) }
         // A retry that is scheduled already finds nothing left to do.
-        failuresQueue.async { flushFailures(of: log, notifier: notifier) }
+        scheduleFlush(of: log)
         _ = await failuresQueue.finishesPendingWork(by: deadline)
     }
 
     private static func flushFailures(of log: CaptureFailureLog, notifier: HistoryChangeNotifier) {
+        if log.pending.latestClear.clearEpoch == nil {
+            // Without the lock, which may stay taken: the sooner an epoch starts, the fewer failures it does not cover.
+            _ = try? log.latestClear()
+        }
         while let failures = log.pending.take() {
             do {
                 if try log.append(failures) {

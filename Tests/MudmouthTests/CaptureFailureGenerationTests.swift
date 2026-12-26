@@ -111,28 +111,31 @@ public final class CaptureFailureGenerationTests: XCTestCase {
         }
     }
 
-    /// Whether the log was cleared since cannot be told, so nothing that may have been erased is brought back.
-    func testAFailureThatCannotReadTheNumberOfClearsCountsAsOlder() throws {
+    /// The latest clear is not known when the failures happen, but that it was earlier can be told as soon as it is.
+    func testAFailureThatCannotReadTheLatestClearIsComparedByTime() throws {
         let directory = try makeDirectory()
         XCTAssertFalse(try CaptureFailureLog(directory: directory).clear())
         let found = OSAllocatedUnfairLock<URL?>(initialState: nil)
         let log = CaptureFailureLog(findSharedDirectory: { found.withLock { $0 } })
+        ProxyRecorder.addFailure(failure("/erased"), in: log)
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertFalse(try CaptureFailureLog(directory: directory).clear())
         ProxyRecorder.addFailure(failure("/unknown"), in: log)
         ProxyRecorder.failuresQueue.sync {}
-        XCTAssertEqual(log.pending.count, 1)
+        XCTAssertEqual(log.pending.count, 2)
         found.withLock { $0 = directory }
         ProxyRecorder.addFailure(failure("/new"), in: log)
         ProxyRecorder.failuresQueue.sync {}
-        XCTAssertEqual(try log.read().failures.map(\.host), ["/new"])
+        XCTAssertEqual(try log.read().failures.map(\.host), ["/unknown", "/new"])
 
-        // The last known number is enough as long as there was no other clear.
+        // The last known clear is enough as long as there was no other one.
         found.withLock { $0 = nil }
         ProxyRecorder.addFailure(failure("/unavailable"), in: log)
         ProxyRecorder.failuresQueue.sync {}
         found.withLock { $0 = directory }
         ProxyRecorder.addFailure(failure("/next"), in: log)
         ProxyRecorder.failuresQueue.sync {}
-        XCTAssertEqual(try log.read().failures.map(\.host), ["/new", "/unavailable", "/next"])
+        XCTAssertEqual(try log.read().failures.map(\.host), ["/unknown", "/new", "/unavailable", "/next"])
     }
 
     // MARK: - Helpers

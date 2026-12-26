@@ -342,6 +342,8 @@ public final class ShutdownDrainTests: XCTestCase {
         let stores = RecordStoreProvider(
             defaults: defaults, open: { container }, failures: failures, lockURL: lockURL, lockTimeout: lockTimeout,
         )
+        // The latest clear is known before anything can fail.
+        ProxyRecorder.failuresQueue.sync {}
         return .init(
             defaults: defaults,
             container: container,

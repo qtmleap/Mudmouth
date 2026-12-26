@@ -10,13 +10,14 @@ import Foundation
 /// The latest failures in a file shared by the app and the packet tunnel. Every change happens under a lock of its own,
 /// so an update of one process never brings back what the other one erased.
 ///
-/// The latest clear is kept in a marker file of its own. A failure carries the clear that was the latest when it happened,
-/// so one that is written late is told apart from a new one whatever the clock says, also after the log itself was damaged.
+/// The latest clear is kept in a marker file of its own. A failure carries the last clear that was known when it happened, and
+/// the instant, so one that is written late is told apart from a new one whatever the clock says, also after the log itself
+/// was damaged. Neither needs a file, see `PendingFailures`: failures happen on an event loop that must not wait for one.
 /// The log keeps the clear too, for when the marker file is lost. While that one is damaged nothing is read or added until
 /// the next clear.
 ///
-/// The time before the first clear has a random epoch as well, started by the first failure. So when both files are lost,
-/// the new ones do not match any failure that happened before.
+/// The time before the first clear has a random epoch as well, started before the first failure is written. So when both files
+/// are lost, the new ones do not match any failure that happened before.
 struct CaptureFailureLog: Sendable {
     struct Contents: Codable, Equatable {
         /// The clears before the failures were written. Failures from before the latest clear are not there any more.
@@ -24,6 +25,8 @@ struct CaptureFailureLog: Sendable {
         var clearGeneration = 0
         /// The epoch of the latest clear, see `ClearMarker`. `nil` for the files of earlier versions, until the next failure.
         var clearEpoch: String?
+        /// See `ClearMarker.startedAt`.
+        var clearStartedAt: UInt64?
         var failures: [CaptureFailure] = []
     }
 
@@ -32,17 +35,30 @@ struct CaptureFailureLog: Sendable {
         /// How many clears there were. Starts over when both files are damaged, so it does not identify a clear by itself.
         var clearGeneration = 0
         /// A random value that no other clear has, nor the time before the first one. `nil` when it is not known, for example
-        /// in the files of earlier versions. Two `nil` are not the same epoch, so a failure without one is never added.
+        /// in the files of earlier versions. Two `nil` are not the same epoch.
         var clearEpoch: String?
+        /// When the epoch started, see `HistoryErasureEpoch.now()`. Tells on which side of the clear a failure happened whose
+        /// process did not know about it yet. `nil` in the files of earlier versions.
+        var startedAt: UInt64?
 
-        /// The epoch of what happens after a number of clears of earlier versions, usually 0.
+        /// The epoch of what happens after a number of clears of earlier versions, usually 0. What happened before it started
+        /// may have been erased by a clear that is not known any more.
         fileprivate static func starting(_ clearGeneration: Int) -> Self {
-            .init(clearGeneration: clearGeneration, clearEpoch: UUID().uuidString)
+            .init(clearGeneration: clearGeneration, clearEpoch: UUID().uuidString, startedAt: HistoryErasureEpoch.now())
         }
 
         /// The next clear. The count starts over instead of overflowing: only the epoch has to be new.
         fileprivate static func after(_ clearGeneration: Int) -> Self {
-            .init(clearGeneration: clearGeneration >= .max ? 1 : clearGeneration + 1, clearEpoch: UUID().uuidString)
+            .init(
+                clearGeneration: clearGeneration >= .max ? 1 : clearGeneration + 1,
+                clearEpoch: UUID().uuidString,
+                startedAt: HistoryErasureEpoch.now(),
+            )
+        }
+
+        /// Whether both files mean the same clear, even if only one of them has the time.
+        fileprivate func isSameClear(as other: Self) -> Bool {
+            clearGeneration == other.clearGeneration && clearEpoch == other.clearEpoch
         }
     }
 
@@ -56,7 +72,7 @@ struct CaptureFailureLog: Sendable {
         /// Not the lock of the history, which is held while records are saved and deleted.
         let lockURL: URL
 
-        /// Small, because it is read on the event loop. Never deleted: the log may be damaged as well.
+        /// Never deleted: the log may be damaged as well.
         var markerURL: URL { fileURL.appendingPathExtension("cleared") }
 
         init(fileURL: URL, lockURL: URL) {
@@ -120,10 +136,17 @@ struct CaptureFailureLog: Sendable {
 
     /// The latest clear by either process, always with an epoch: the first one is started here when there is none yet.
     ///
-    /// Usually reads only the marker file, so this is quick enough for an event loop. It never waits for the lock, which is
-    /// needed only once, to add an epoch to the files of an earlier version. Throws `SharedStoreLockError.lockTimeout` when it
-    /// is taken at that moment, and when the marker file is damaged, or cannot be read or written.
+    /// Blocks while the files are used, so never call it on an event loop. The failures that are added from then on carry the
+    /// result. It never waits for the lock, which is needed only once, to add an epoch to the files of an earlier version.
+    /// Throws `SharedStoreLockError.lockTimeout` when it is taken at that moment, and when the marker file is damaged, or cannot
+    /// be read or written.
     func latestClear() throws -> ClearMarker {
+        let latestClear = try findLatestClear()
+        pending.keep(latestClear)
+        return latestClear
+    }
+
+    private func findLatestClear() throws -> ClearMarker {
         let files = try findFiles()
         let marker = try readMarker(in: files)
         if let marker, marker.clearEpoch != nil {
@@ -196,7 +219,7 @@ struct CaptureFailureLog: Sendable {
         return try JSONDecoder().decode(ClearMarker.self, from: data)
     }
 
-    /// Adds a failure that happened just now.
+    /// Adds a failure that happened just now. Blocks like `latestClear()`.
     func append(_ failure: CaptureFailure) throws -> Bool {
         try append([.init(failure: failure, latestClear: latestClear())])
     }
@@ -216,7 +239,8 @@ struct CaptureFailureLog: Sendable {
         return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: timeout, shouldCancel: shouldCancel) {
             var contents = try prepareForUpdate(in: files)
             let latestClear = contents.latestClear
-            let added = failures.filter { $0.latestClear.clearEpoch != nil && $0.latestClear == latestClear }.map(\.failure)
+            pending.keep(latestClear)
+            let added = failures.filter { $0.isLater(than: latestClear) }.map(\.failure)
             guard !added.isEmpty else { return false }
             contents.failures = (contents.failures + added).suffix(Self.maxFailures)
             try write(contents, to: files.fileURL)
@@ -259,6 +283,7 @@ extension CaptureFailureLog.ClearMarker {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         clearGeneration = try max(0, container.decode(Int.self, forKey: .clearGeneration))
         clearEpoch = try container.decodeIfPresent(String.self, forKey: .clearEpoch)
+        startedAt = try container.decodeIfPresent(UInt64.self, forKey: .startedAt)
     }
 }
 
@@ -268,21 +293,30 @@ extension CaptureFailureLog.Contents {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         clearGeneration = try max(0, container.decodeIfPresent(Int.self, forKey: .clearGeneration) ?? 0)
         clearEpoch = try container.decodeIfPresent(String.self, forKey: .clearEpoch)
+        clearStartedAt = try container.decodeIfPresent(UInt64.self, forKey: .clearStartedAt)
         failures = try container.decodeIfPresent([CaptureFailure].self, forKey: .failures) ?? []
     }
 
     fileprivate init(latestClear: CaptureFailureLog.ClearMarker, failures: [CaptureFailure] = []) {
-        self.init(clearGeneration: latestClear.clearGeneration, clearEpoch: latestClear.clearEpoch, failures: failures)
+        self.init(
+            clearGeneration: latestClear.clearGeneration, clearEpoch: latestClear.clearEpoch, clearStartedAt: latestClear.startedAt,
+            failures: failures,
+        )
     }
 
     fileprivate var latestClear: CaptureFailureLog.ClearMarker {
-        .init(clearGeneration: clearGeneration, clearEpoch: clearEpoch)
+        .init(clearGeneration: clearGeneration, clearEpoch: clearEpoch, startedAt: clearStartedAt)
     }
 
     /// Empty when the log was cleared since these were written. Without a marker, or with one of an earlier version that
     /// is behind the log, only the log knows the latest clear.
     fileprivate func after(_ marker: CaptureFailureLog.ClearMarker?) -> Self {
-        guard let marker, marker != latestClear else { return self }
+        guard let marker else { return self }
+        if marker.isSameClear(as: latestClear) {
+            var contents = self
+            contents.clearStartedAt = marker.startedAt ?? clearStartedAt
+            return contents
+        }
         if marker.clearEpoch == nil, marker.clearGeneration <= clearGeneration {
             return self
         }

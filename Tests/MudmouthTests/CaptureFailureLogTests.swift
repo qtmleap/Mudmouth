@@ -208,6 +208,7 @@ public final class CaptureFailureLogTests: XCTestCase {
         var log = CaptureFailureLog(directory: directory)
         log.appendTimeout = 0.05
         log.contentionCooldown = .milliseconds(200)
+        _ = try log.latestClear()
         let descriptor = try takeLock(in: directory)
 
         let start = ContinuousClock.now
@@ -263,9 +264,17 @@ public final class CaptureFailureLogTests: XCTestCase {
         XCTAssertEqual(try log.read().failures.map(\.host), ["/later"])
     }
 
-    /// Whether they were erased since cannot be told, see `CaptureFailureEpochTests`. The next one is not held up by them.
-    func testFailuresFromBeforeTheSharedContainerWasFoundAreDroppedWithTheNextOne() throws {
+    /// Only without a marker it cannot be told whether they were erased since, see `CaptureFailureEpochTests`.
+    func testFailuresFromBeforeTheSharedContainerWasFoundAreKeptIfTheLatestClearIsKnownToBeEarlier() throws {
+        try assertFailuresFromBeforeTheContainerWasFound(isMarked: true, are: (11 ..< 61).map(String.init) + ["next"])
+        try assertFailuresFromBeforeTheContainerWasFound(isMarked: false, are: ["next"])
+    }
+
+    private func assertFailuresFromBeforeTheContainerWasFound(isMarked: Bool, are expected: [String]) throws {
         let directory = try makeDirectory()
+        if isMarked {
+            _ = try CaptureFailureLog(directory: directory).latestClear()
+        }
         let found = OSAllocatedUnfairLock<URL?>(initialState: nil)
         let log = CaptureFailureLog(findSharedDirectory: { found.withLock { $0 } })
         for index in 0 ..< 60 {
@@ -277,7 +286,10 @@ public final class CaptureFailureLogTests: XCTestCase {
         ProxyRecorder.addFailure(failure("60"), in: log)
         ProxyRecorder.failuresQueue.sync {}
         XCTAssertTrue(log.pending.isEmpty)
-        XCTAssertEqual(try log.read().failures.map(\.host), ["60"])
+        // They do not hold up the next one.
+        ProxyRecorder.addFailure(failure("next"), in: log)
+        ProxyRecorder.failuresQueue.sync {}
+        XCTAssertEqual(try log.read().failures.map(\.host), expected.suffix(50))
     }
 
     // MARK: - Shared container

@@ -301,7 +301,7 @@ private final class EpochFile: Sendable {
 }
 
 /// Runs on the event loop of the proxy, and tells for how long that did nothing.
-private final class Heartbeat: Sendable {
+final class Heartbeat: Sendable {
     private struct State {
         var count = 0
         var last = ContinuousClock.now
@@ -327,7 +327,7 @@ private final class Heartbeat: Sendable {
 }
 
 /// Never answers for `/hanging`, so only the deadline of the phase ends the wait.
-private struct HangingProcessor: HTTPPluginProcessing {
+struct HangingProcessor: HTTPPluginProcessing {
     func matches(_ request: HTTPPluginRequest) -> Bool {
         request.path == "/hanging"
     }

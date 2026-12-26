@@ -160,6 +160,8 @@ public final class RecordingHealthTests: XCTestCase {
     func testFailuresOfCapturedHostsAreKeptWithoutContent() throws {
         let (defaults, failures) = try (makeDefaults(), makeFailureLog())
         let stores = RecordStoreProvider(defaults: defaults, open: { throw Failure.expected }, failures: failures)
+        // The latest clear is known by then.
+        ProxyRecorder.failuresQueue.sync {}
         let recorder = ProxyRecorder(options: [option("Example.com"), option("off.example.com", capture: false)], stores: stores) { true }
         recorder.requestHead(requestHead("/secret?token=1"))
         recorder.exchangeFailed(host: host, reason: "upstream_reset")
@@ -193,6 +195,7 @@ public final class RecordingHealthTests: XCTestCase {
         // Every write is announced, because the clock moves on by one interval each time.
         let notifier = HistoryChangeNotifier(post: { posts.increment() }, now: { posts.tick() }, schedule: { _, _ in })
         try HistoryChangeNotifier.$shared.withValue(notifier) {
+            _ = try failures.latestClear()
             // Failures that arrive before the queue gets to them are written and announced together.
             ProxyRecorder.failuresQueue.suspend()
             for index in 0 ..< 60 {

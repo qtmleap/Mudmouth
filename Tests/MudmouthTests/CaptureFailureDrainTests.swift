@@ -122,6 +122,8 @@ public final class CaptureFailureDrainTests: XCTestCase {
         var log = CaptureFailureLog(directory: directory)
         log.appendTimeout = 0
         log.contentionCooldown = .seconds(60)
+        // Like the tunnel, which does this before anything can fail.
+        _ = try log.latestClear()
         return (directory, log)
     }
 
