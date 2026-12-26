@@ -136,6 +136,10 @@ final class FakeProcessor: HTTPPluginProcessing, @unchecked Sendable {
     var matcher: @Sendable (HTTPPluginRequest) -> Bool = { $0.host == "api.example.com" }
     /// Runs after a phase decided its result and before it returns (used to revoke mid-flight).
     var afterProcess: (@Sendable (HTTPPluginPhase) -> Void)?
+    /// Attached to every enter result.
+    var onAccept: (@Sendable () -> Void)?
+    /// Suspends the authorization check with this number (from 1). Such a check also answers after it was cancelled.
+    var holdCheck: (@Sendable (Int) async -> Void)?
 
     init(recorder: Recorder) {
         self.recorder = recorder
@@ -201,9 +205,13 @@ final class FakeProcessor: HTTPPluginProcessing, @unchecked Sendable {
     }
 
     func isAuthorized() async -> Bool {
-        let gated = lock.withLock {
+        let (gated, number) = lock.withLock {
             authorizationChecks += 1
-            return authorizationGated
+            return (authorizationGated, authorizationChecks)
+        }
+        if let holdCheck {
+            await holdCheck(number)
+            return lock.withLock { authorized }
         }
         if gated {
             let id = UUID()
@@ -251,6 +259,12 @@ final class FakeProcessor: HTTPPluginProcessing, @unchecked Sendable {
         let result = lock.withLock { results[phase] } ?? .success(nil)
         afterProcess?(phase)
         return try result.get()
+    }
+
+    func processEnter(
+        _ phase: HTTPPluginPhase, request: HTTPPluginRequest, response: HTTPPluginResponse?,
+    ) async throws -> HTTPPluginEnterResult {
+        try await HTTPPluginEnterResult(body: process(phase, request: request, response: response), onAccept: onAccept)
     }
 }
 

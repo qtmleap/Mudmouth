@@ -154,6 +154,7 @@ public final class HTTPHookHandler: ChannelDuplexHandler {
     private let isConsentGranted: @Sendable () -> Bool
     let configuration: HTTPHookConfiguration
     let leaveTracker: LeaveTaskTracker
+    lazy var acceptQueue = DispatchQueue(label: "MudmouthHTTPHooks.onAccept")
     private var limits: HTTPHookLimits {
         configuration.limits
     }
@@ -581,7 +582,7 @@ private extension HTTPHookHandler {
             bodies = [ByteBuffer(bytes: replacement)]
             forwarded = replacement
         }
-        report(outcome, original: original, forwarded: forwarded, for: collected.exchange.request)
+        settle(outcome, original: original, forwarded: forwarded, for: collected.exchange.request)
         if collected.exchange.request != nil {
             collected.exchange.request?.body = forwarded
             retainedBytes += forwarded.count - collected.exchange.retained
@@ -898,7 +899,7 @@ private extension HTTPHookHandler {
             bodies = [ByteBuffer(bytes: replacement)]
             forwarded = replacement
         }
-        report(outcome, original: original, forwarded: forwarded, for: collected.exchange.request)
+        settle(outcome, original: original, forwarded: forwarded, for: collected.exchange.request)
         let response = HTTPPluginResponse(
             status: Int(head.status.code), headers: HTTPHookMessage.lowercasedHeaders(head.headers), body: forwarded,
         )

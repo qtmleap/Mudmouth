@@ -220,6 +220,23 @@ public final class ShutdownDrainTests: XCTestCase {
         await first.value
     }
 
+    func testStoppingThroughTheHandleDrainsItsRunOnly() async throws {
+        let (first, second) = try (makeRig(), makeRig())
+        let context = try TLSHandshakeFailureTests.Identity().serverContext
+        let proxy = LocalHTTPProxy(group: MultiThreadedEventLoopGroup.singleton) { true }
+        let handle = MITMRunHandle()
+        _ = try await proxy.start(port: 0, allowedHosts: [host], serverContext: context, stores: first.stores, runHandle: handle)
+        exchange("/first", with: first.makeRecorder())
+        await handle.stop()
+        XCTAssertEqual(try first.paths(), ["/first"])
+
+        _ = try await proxy.start(port: 0, allowedHosts: [host], serverContext: context, stores: second.stores)
+        await handle.stop()
+        exchange("/second", with: second.makeRecorder())
+        await proxy.stop()
+        XCTAssertEqual(try second.paths(), ["/second"], "the old handle must not have ended these stores")
+    }
+
     // MARK: - Connections that do not close
 
     func testAStopGivesUpOnAChannelThatNeverClosesAndStillDrains() async throws {

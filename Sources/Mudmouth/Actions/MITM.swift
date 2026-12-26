@@ -21,7 +21,26 @@ public enum MITM {
         pluginProcessor: (any HTTPPluginProcessing)? = nil,
         onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)? = nil,
     ) async throws {
+        try await startTunnel(options: options, pluginProcessor: pluginProcessor, runHandle: makeRunHandle(), onDiagnostic: onDiagnostic)
+    }
+
+    /// Takes down the run it is passed to, from before that run begins. Create one per start, and register it wherever a stop
+    /// may come from before awaiting the start.
+    public static func makeRunHandle() -> MITMRunHandle {
+        MITMRunHandle()
+    }
+
+    /// Same as above, but `runHandle` can end this run at any time, even while it is still starting.
+    /// Throws `CancellationError` when it did before the start finished; the port is free again then.
+    /// - Parameter runHandle: From `makeRunHandle()`. It cannot be used for a second start.
+    public static func startTunnel(
+        options: [String: NSObject]? = nil,
+        pluginProcessor: (any HTTPPluginProcessing)? = nil,
+        runHandle: MITMRunHandle,
+        onDiagnostic: (@Sendable (HTTPHookDiagnostic) -> Void)? = nil,
+    ) async throws {
         try CaptureAuthorization.requireConsent()
+        try runHandle.checkCancellation()
         let decoder = JSONDecoder()
         guard let options,
               let keyData = options[NEVPNConnectionStartOptionPassword] as? Data,
@@ -45,6 +64,7 @@ public enum MITM {
             stores: stores,
             observerFactory: { ProxyRecorder(options: targets, connectHost: $0.host, stores: stores) },
             hooks: HTTPHookConfiguration(onDiagnostic: onDiagnostic),
+            runHandle: runHandle,
         )
     }
 
@@ -52,6 +72,7 @@ public enum MITM {
     /// written: the process may be suspended or end right afterwards. Exchanges that could not be saved by then are counted
     /// as dropped.
     /// Only ends the run that is active when this is called. One that is started meanwhile keeps running and recording.
+    /// A run that has yet to begin is not active; only its `MITMRunHandle` can stop that one.
     public static func stopTunnel() async {
         await proxy.stop()
     }

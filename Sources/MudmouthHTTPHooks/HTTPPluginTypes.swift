@@ -56,6 +56,24 @@ public struct HTTPPluginResponse: Sendable, Equatable {
     }
 }
 
+/// What an enter phase produced.
+public struct HTTPPluginEnterResult: Sendable {
+    /// Replaces that leg's JSON body; `nil` means no mutation.
+    public var body: Data?
+    /// The side effects of the phase. Called at most once, and only when the result is committed: the phase finished in
+    /// time, the authorization check after it succeeded, the connection is still open and `body` could be applied.
+    /// Otherwise it is released without a call, and the original message is forwarded or the connection closes.
+    ///
+    /// Runs on a serial queue of the connection, never on its event loop, so it may take locks. It does not delay the
+    /// message, which may already be forwarded, or its connection closed, by the time it runs.
+    public var onAccept: (@Sendable () -> Void)?
+
+    public init(body: Data? = nil, onAccept: (@Sendable () -> Void)? = nil) {
+        self.body = body
+        self.onAccept = onAccept
+    }
+}
+
 /// Async seam between the NIO transport and a plugin runtime. The transport never blocks its event loop on it.
 @available(macOS 14, iOS 17, *)
 public protocol HTTPPluginProcessing: Sendable {
@@ -66,4 +84,19 @@ public protocol HTTPPluginProcessing: Sendable {
     /// Runs one phase. On an enter phase the returned data replaces that leg's JSON body; `nil` means no mutation.
     /// Data returned from a leave phase is ignored.
     func process(_ phase: HTTPPluginPhase, request: HTTPPluginRequest, response: HTTPPluginResponse?) async throws -> Data?
+    /// Runs one enter phase. The transport calls this instead of `process` for `requestEnter` and `responseEnter`, whose result
+    /// may still be discarded after it returned. Implement it to defer side effects to `HTTPPluginEnterResult.onAccept`; the
+    /// default calls `process` and has none.
+    func processEnter(
+        _ phase: HTTPPluginPhase, request: HTTPPluginRequest, response: HTTPPluginResponse?,
+    ) async throws -> HTTPPluginEnterResult
+}
+
+@available(macOS 14, iOS 17, *)
+public extension HTTPPluginProcessing {
+    func processEnter(
+        _ phase: HTTPPluginPhase, request: HTTPPluginRequest, response: HTTPPluginResponse?,
+    ) async throws -> HTTPPluginEnterResult {
+        try await HTTPPluginEnterResult(body: process(phase, request: request, response: response))
+    }
 }

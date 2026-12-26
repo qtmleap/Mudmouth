@@ -78,6 +78,8 @@ extension HTTPHookHandler {
     struct Outcome: Sendable {
         var authorized: Bool
         var replacement: Data?
+        /// Dropped together with an outcome that comes too late or is not authorized.
+        var onAccept: (@Sendable () -> Void)?
         /// `nil` when no callback finished: revoked before it ran, or already reported as timed out or busy.
         var kind: HTTPHookDiagnostic.Kind?
     }
@@ -90,7 +92,9 @@ extension HTTPHookHandler {
         guard await processor.isAuthorized() else { return Outcome(authorized: false) }
         var outcome = Outcome(authorized: true)
         do {
-            outcome.replacement = try await processor.process(phase, request: request, response: response)
+            let result = try await processor.processEnter(phase, request: request, response: response)
+            outcome.replacement = result.body
+            outcome.onAccept = result.onAccept
             outcome.kind = .executed
         } catch {
             outcome.kind = .failed
@@ -120,10 +124,15 @@ extension HTTPHookHandler {
         configuration.onDiagnostic?(HTTPHookDiagnostic(host: request.host, kind: kind))
     }
 
-    /// Reports a finished enter hook. A result that could not replace the body counts as failed.
-    func report(_ outcome: Outcome, original: Data, forwarded: Data, for request: HTTPPluginRequest?) {
+    /// Commits and reports a finished enter hook, whose phase token and authorization the caller has checked.
+    /// A result that could not replace the body counts as failed, so its side effects are discarded as well.
+    func settle(_ outcome: Outcome, original: Data, forwarded: Data, for request: HTTPPluginRequest?) {
         let isRejected = outcome.replacement.map { $0 != original && $0 != forwarded } ?? false
         report(outcome.kind == .executed && isRejected ? .failed : outcome.kind, for: request)
+        if !isRejected, let onAccept = outcome.onAccept {
+            // Foreign code: it must neither block the event loop nor re-enter the handler in the middle of a commit.
+            acceptQueue.async(execute: onAccept)
+        }
     }
 
     /// Owns the callback bodies until the local end-write completes or the handler aborts.

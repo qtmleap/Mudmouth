@@ -59,6 +59,11 @@ final class LocalProxyChannels: @unchecked Sendable {
         return accepted
     }
 
+    /// Whether the run of `generation` may still accept channels.
+    func isActive(generation expected: Int) -> Bool {
+        lock.withLock { running && generation == expected }
+    }
+
     func stop(generation expected: Int? = nil) -> [Channel] {
         end(generation: expected).channels
     }
@@ -120,15 +125,18 @@ final class LocalHTTPProxy: @unchecked Sendable {
 
     /// - Parameter closeTimeout: How many seconds a stop waits for its connections to close.
     /// - Parameter didRequestClose: Runs before a stop waits for its connections to close, so tests can hold it there.
+    /// - Parameter didBind: Runs after a start has bound its port and before it checks its run again, likewise.
     init(
         group: EventLoopGroup,
         isConsentGranted: @escaping @Sendable () -> Bool = { CaptureAuthorization.isGranted },
         closeTimeout: TimeInterval = 2,
         didRequestClose: @escaping @Sendable () async -> Void = {},
+        didBind: @escaping @Sendable () async -> Void = {},
     ) {
         self.group = group
         self.closeTimeout = closeTimeout
         self.didRequestClose = didRequestClose
+        self.didBind = didBind
         self.isConsentGranted = isConsentGranted
         channels = LocalProxyChannels(isConsentGranted: isConsentGranted)
     }
@@ -138,6 +146,7 @@ final class LocalHTTPProxy: @unchecked Sendable {
     /// Binds `127.0.0.1:port`; pass `0` to let the system pick and read it from the returned channel.
     /// - Parameter stores: Drained by the `stop()` that ends this run, and by no other. Not when the start itself fails.
     /// - Parameter observerFactory: Called when a connection was accepted, so its authority has no host before the CONNECT.
+    /// - Parameter runHandle: Ends this run, and no other, at any time. The start then throws `CancellationError`.
     func start(
         port: Int = 6836,
         allowedHosts: Set<String>,
@@ -147,10 +156,19 @@ final class LocalHTTPProxy: @unchecked Sendable {
         observerFactory: @escaping (HTTPHookAuthority) -> (any HTTPExchangeObserving)? = { _ in nil },
         upstream: HTTPProxyUpstream = .init(),
         hooks: HTTPHookConfiguration = .init(),
+        runHandle: MITMRunHandle? = nil,
     ) async throws -> Channel {
         guard isConsentGranted() else { throw CaptureAuthorization.Failure.consentRequired }
+        try runHandle?.checkCancellation()
         let leaves = LeaveTaskTracker()
         guard let generation = channels.begin(stores: stores, leaves: leaves) else { throw LocalProxyChannels.Failure.alreadyRunning }
+        do {
+            // From here on the handle ends the run itself, together with every channel registered below.
+            try runHandle?.attach { [self] in end(generation: generation) }
+        } catch {
+            _ = channels.end(generation: generation)
+            throw error
+        }
         let channels = channels
         let isConsentGranted = isConsentGranted
         // Only ever invoked on the child's event loop, one call per accepted connection.
@@ -159,6 +177,13 @@ final class LocalHTTPProxy: @unchecked Sendable {
             let listener = try await ServerBootstrap(group: group)
                 .serverChannelOption(ChannelOptions.backlog, value: 256)
                 .serverChannelOption(ChannelOptions.socket(SOL_SOCKET, SO_REUSEADDR), value: 1)
+                // Before the bind, so that a stop closes the listener whatever state it is in, and waits until its port is free.
+                .serverChannelInitializer { channel in
+                    guard channels.register(channel, generation: generation) else {
+                        return channel.eventLoop.makeFailedFuture(CancellationError())
+                    }
+                    return channel.eventLoop.makeSucceededVoidFuture()
+                }
                 .childChannelInitializer { channel in
                     guard channels.register(channel, generation: generation) else { return channel.close() }
                     let authority = HTTPHookAuthority()
@@ -194,17 +219,18 @@ final class LocalHTTPProxy: @unchecked Sendable {
                 .childChannelOption(ChannelOptions.socket(IPPROTO_TCP, TCP_NODELAY), value: 1)
                 .childChannelOption(ChannelOptions.socket(SOL_SOCKET, SO_REUSEADDR), value: 1)
                 .bind(host: "127.0.0.1", port: port).get()
-            guard channels.register(listener, generation: generation) else {
+            await didBind()
+            guard channels.isActive(generation: generation), isConsentGranted() else {
                 try? await listener.close().get()
-                if !isConsentGranted() {
-                    throw CaptureAuthorization.Failure.consentRequired
-                }
                 throw CancellationError()
             }
             return listener
         } catch {
+            // A stop closes the listener under the bind, which then fails with an error of its own.
+            let isStopped = !channels.isActive(generation: generation)
             await abort(channels.end(generation: generation))
-            throw error
+            guard isConsentGranted() else { throw CaptureAuthorization.Failure.consentRequired }
+            throw isStopped ? CancellationError() : error
         }
     }
 
@@ -212,9 +238,17 @@ final class LocalHTTPProxy: @unchecked Sendable {
     /// same run. A run that begins meanwhile is not affected. Also waits for a run that another call is still ending.
     /// A connection that does not close within `closeTimeout` is left behind, so that the stores are always drained.
     func stop() async {
-        let task = ending.withLock { ending in
+        await end().value
+    }
+
+    // MARK: Private
+
+    /// Ends the current run, or only the one of `generation`. The run accepts nothing any more once this returns; the task
+    /// closes what it had and also waits for the runs that ended earlier.
+    private func end(generation: Int? = nil) -> Task<Void, Never> {
+        ending.withLock { ending in
             // Before anything is awaited: from here on, the channels and stores of the next run may be registered.
-            let run = channels.end()
+            let run = channels.end(generation: generation)
             let previous = ending
             let task = Task {
                 await abort(run, didRequestClose: didRequestClose)
@@ -224,10 +258,7 @@ final class LocalHTTPProxy: @unchecked Sendable {
             ending = task
             return task
         }
-        await task.value
     }
-
-    // MARK: Private
 
     private func abort(_ run: LocalProxyChannels.Run, didRequestClose: () async -> Void = {}) async {
         // The connections of these callbacks have closed, so no channel can tell them.
@@ -280,6 +311,7 @@ final class LocalHTTPProxy: @unchecked Sendable {
     private let isConsentGranted: @Sendable () -> Bool
     private let closeTimeout: TimeInterval
     private let didRequestClose: @Sendable () async -> Void
+    private let didBind: @Sendable () async -> Void
     private let channels: LocalProxyChannels
     /// The latest stop, which may still be closing or draining its run.
     private let ending = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
