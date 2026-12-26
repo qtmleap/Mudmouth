@@ -11,6 +11,7 @@ import XCTest
 
 private final class FakeConnection: NEVPNConnection, @unchecked Sendable {
     var fakeStatus: NEVPNStatus
+    private(set) var startCount = 0
     private(set) var stopCount = 0
 
     init(_ status: NEVPNStatus) {
@@ -20,6 +21,10 @@ private final class FakeConnection: NEVPNConnection, @unchecked Sendable {
 
     override var status: NEVPNStatus { fakeStatus }
 
+    override func startVPNTunnel(options _: [String: NSObject]? = nil) throws {
+        startCount += 1
+    }
+
     override func stopVPNTunnel() {
         stopCount += 1
     }
@@ -28,6 +33,8 @@ private final class FakeConnection: NEVPNConnection, @unchecked Sendable {
 /// Never saved, so the VPN preferences of the device are not touched.
 private final class FakeManager: NETunnelProviderManager, @unchecked Sendable {
     private let fakeConnection: FakeConnection
+    /// Runs while the caller is suspended until the configuration is saved.
+    var onSave: @MainActor () -> Void = {}
 
     init(_ connection: FakeConnection, provider: String = "\(Bundle.main.bundleIdentifier ?? "").packet-tunnel") {
         fakeConnection = connection
@@ -38,6 +45,10 @@ private final class FakeManager: NETunnelProviderManager, @unchecked Sendable {
     }
 
     override var connection: NEVPNConnection { fakeConnection }
+
+    override func saveToPreferences() async throws {
+        await onSave()
+    }
 }
 
 private struct EmptyStorage: CAIdentityStorage {
@@ -137,6 +148,59 @@ public final class VPNStatusTests: XCTestCase {
         XCTAssertEqual(result, .status(.invalid))
     }
 
+    // MARK: - Starting
+
+    func testAnAutomaticStartInvalidatedWhileTheConfigurationIsSavedIsAbandoned() async throws {
+        try await withConsent {
+            for isInvalidated in [true, false] {
+                let connection = FakeConnection(.disconnected)
+                let manager = FakeManager(connection)
+                let mudmouth = makeMudmouth { [manager] }
+                var (isWanted, saves, checks) = (true, 0, 0)
+                manager.onSave = {
+                    saves += 1
+                    isWanted = !isInvalidated
+                }
+                try await mudmouth.startVPNTunnel(options: [.init(host: "example.com", paths: [])]) {
+                    checks += 1
+                    XCTAssertEqual(saves, 1, "Only the last moment counts")
+                    return isWanted
+                }
+                XCTAssertEqual(checks, 1)
+                XCTAssertEqual(connection.startCount, isInvalidated ? 0 : 1)
+            }
+        }
+    }
+
+    func testAnInvalidatedStartDoesNotReportTheWithdrawnConsent() async throws {
+        try await withConsent {
+            let connection = FakeConnection(.disconnected)
+            let manager = FakeManager(connection)
+            manager.onSave = { CaptureAuthorization.revoke() }
+            let mudmouth = makeMudmouth { [manager] }
+            try await mudmouth.startVPNTunnel(options: [.init(host: "example.com", paths: [])]) { CaptureAuthorization.isGranted }
+            XCTAssertEqual(connection.startCount, 0)
+
+            // A start that is still wanted does.
+            CaptureAuthorization.grant()
+            do {
+                try await mudmouth.startVPNTunnel(options: [.init(host: "example.com", paths: [])]) { true }
+                XCTFail("Missing consent must reject the start")
+            } catch {
+                XCTAssertTrue(error is CaptureAuthorization.Failure)
+            }
+            XCTAssertEqual(connection.startCount, 0)
+        }
+    }
+
+    func testAStartWithoutAConditionStillStarts() async throws {
+        try await withConsent {
+            let connection = FakeConnection(.disconnected)
+            try await makeMudmouth { [FakeManager(connection)] }.startVPNTunnel(options: [.init(host: "example.com", paths: [])])
+            XCTAssertEqual(connection.startCount, 1)
+        }
+    }
+
     // MARK: - Stopping
 
     func testStopUsesTheReloadedConfiguration() async throws {
@@ -192,6 +256,14 @@ public final class VPNStatusTests: XCTestCase {
         let mudmouth = makeMudmouth { [FakeManager(FakeConnection(.connected), provider: "com.example.other")] }
         let status = await mudmouth.currentVPNStatus()
         XCTAssertEqual(status, .invalid)
+    }
+
+    /// Restores the consent of the test process afterwards.
+    private func withConsent(_ body: () async throws -> Void) async throws {
+        let previous = CaptureAuthorization.defaults.integer(forKey: CaptureAuthorization.key)
+        defer { CaptureAuthorization.defaults.set(previous, forKey: CaptureAuthorization.key) }
+        CaptureAuthorization.grant()
+        try await body()
     }
 
     private func makeMudmouth(loadManagers: @escaping @MainActor () async throws -> [NETunnelProviderManager]) -> Mudmouth {

@@ -18,6 +18,7 @@ final class RecordStoreProvider: Sendable {
     private struct State {
         var store: RecordStore?
         var isOpening = false
+        var isDrained = false
         var retryAt: ContinuousClock.Instant
     }
 
@@ -60,7 +61,7 @@ final class RecordStoreProvider: Sendable {
             if state.store != nil || state.isOpening {
                 return (true, false)
             }
-            guard now() >= state.retryAt else {
+            guard !state.isDrained, now() >= state.retryAt else {
                 return (false, false)
             }
             state.isOpening = true
@@ -85,11 +86,31 @@ final class RecordStoreProvider: Sendable {
         return store
     }
 
+    /// Ends recording for this run. Waits at most `timeout` seconds until the finished exchanges and the failures are written
+    /// and their changes announced. Exchanges that could not be saved by then are counted as dropped. Call it after
+    /// the connections are closed, because later exchanges are lost.
+    func drain(timeout: TimeInterval = 2.0) async {
+        let store = state.withLock { state in
+            state.isDrained = true
+            return state.store
+        }
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        // The rest is for ending what waits for a lock, and for counting what is lost.
+        let lockDeadline = deadline - .seconds(min(0.25, timeout / 4))
+        async let loggedFailures: Void = ProxyRecorder.drainFailures(in: failures, lockDeadline: lockDeadline, deadline: deadline)
+        await store?.drain(lockDeadline: lockDeadline, deadline: deadline)
+        await loggedFailures
+        // The counters are handed over asynchronously otherwise, which the end of the process could prevent.
+        defaults.synchronize()
+        HistoryChangeNotifier.shared.flush()
+    }
+
     /// Only a saved exchange clears the recording error, so a successful attempt leaves it in place.
     private func reopen() {
         let store = openStore()
         state.withLock { state in
-            state.store = store
+            // A store that is opened too late would accept exchanges that nobody waits for.
+            state.store = state.isDrained ? nil : store
             state.isOpening = false
             state.retryAt = now() + Self.retryInterval
         }

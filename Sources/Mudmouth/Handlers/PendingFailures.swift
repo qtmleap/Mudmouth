@@ -21,12 +21,21 @@ final class PendingFailures: Sendable {
         var failures: [PendingFailure] = []
         var clearGeneration = 0
         var isFlushing = false
+        var drainDeadline: ContinuousClock.Instant?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     var count: Int { state.withLock { $0.failures.count } }
     var isEmpty: Bool { state.withLock { $0.failures.isEmpty } }
+    /// Something is waiting to be written, or being written right now.
+    var isBusy: Bool { state.withLock { $0.isFlushing || !$0.failures.isEmpty } }
+
+    /// When the flush has to give up waiting for the lock, while the tunnel is stopping. `nil` otherwise.
+    var drainDeadline: ContinuousClock.Instant? {
+        get { state.withLock { $0.drainDeadline } }
+        set { state.withLock { $0.drainDeadline = newValue } }
+    }
 
     /// Never waits for the lock of the log or the disk. Returns whether the caller has to schedule a flush.
     /// - Parameter clearGeneration: `nil` when it cannot be read. The last known one is used then, or 0 for a log that was

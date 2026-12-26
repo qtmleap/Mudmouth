@@ -43,6 +43,8 @@ final class RecordStore: @unchecked Sendable {
     /// for the full timeout, one after the other.
     private let contentionCooldown: Duration
     private let followUpDelay: Duration
+    /// Not part of the writer, which the next run of the tunnel uses again.
+    private let pendingSaves = PendingSaves()
 
     // Only accessed on the queue of the writer.
     private var cooldownEnd: ContinuousClock.Instant?
@@ -91,6 +93,7 @@ final class RecordStore: @unchecked Sendable {
     }
 
     /// Saves one exchange after the ones enqueued before, without blocking the caller. `completion` runs on the queue.
+    /// Once the store is drained, the exchange is lost, which is flagged and counted.
     func enqueue(
         _ message: HTTP.MessageContainer,
         isCounted: Bool = false,
@@ -98,16 +101,25 @@ final class RecordStore: @unchecked Sendable {
         completion: @escaping @Sendable (UUID?) -> Void,
     ) {
         let notifier = HistoryChangeNotifier.shared
-        writer.queue.async { [self] in
-            HistoryChangeNotifier.$shared.withValue(notifier) {
-                completion(save(message, isCounted: isCounted, isConsentGranted: isConsentGranted))
+        let pending = PendingSaves.Save(isCounted: isCounted, isConsentGranted: isConsentGranted)
+        let isAccepted = pendingSaves.add(pending) { id in
+            writer.queue.async { [self] in
+                HistoryChangeNotifier.$shared.withValue(notifier) {
+                    completion(pendingSaves.start(id) ? save(message, id: id, isConsentGranted: isConsentGranted) : nil)
+                }
             }
+        }
+        if !isAccepted {
+            flagAbandoned([pending])
+            writer.queue.async { completion(nil) }
         }
     }
 
     /// Saves one exchange and returns its record ID, or `nil` after flagging and counting the loss. An exchange is lost
-    /// when the lock stays taken for longer than `lockTimeout`. Without consent nothing is saved, which is not a loss.
-    private func save(_ message: HTTP.MessageContainer, isCounted: Bool, isConsentGranted: () -> Bool) -> UUID? {
+    /// when the lock stays taken for longer than `lockTimeout`, or until the deadline of a drain. Without consent nothing is
+    /// saved, which is not a loss.
+    private func save(_ message: HTTP.MessageContainer, id: Int, isConsentGranted: () -> Bool) -> UUID? {
+        defer { pendingSaves.finish(id) }
         guard isConsentGranted() else { return nil }
         let host = message.request.host
         let bytes = message.request.storedByteCount + message.response.storedByteCount
@@ -119,7 +131,8 @@ final class RecordStore: @unchecked Sendable {
                     return (id: id, retention: enforceLimits(adding: bytes))
                 }
             }
-            guard let (id, retention) = saved else { return nil }
+            guard let (recordID, retention) = saved else { return nil }
+            pendingSaves.finish(id)
             if retention.isFailed {
                 ProxyRecorder.setRecordingError(.retentionFailed, in: defaults)
             } else {
@@ -129,23 +142,28 @@ final class RecordStore: @unchecked Sendable {
                 scheduleFollowUp()
             }
             HistoryChangeNotifier.shared.historyDidChange()
-            return id
+            return recordID
         } catch {
             // An exchange that must not be recorded any more is not a loss, however the attempt ended.
-            if isConsentGranted() {
+            // A drain that gave up on this one has counted it already.
+            if let pending = pendingSaves.finish(id), isConsentGranted() {
                 let reason = (error as? SaveFailure)?.reason ?? .saveFailed
-                ProxyRecorder.flagLostExchange(reason, isCounted: isCounted, in: defaults)
+                ProxyRecorder.flagLostExchange(reason, isCounted: pending.isCounted, in: defaults)
             }
             return nil
         }
     }
 
     /// Waits for the lock of the history, but only looks once whether it is free while the last wait is known to have
-    /// been in vain.
+    /// been in vain. A drain waits until its deadline instead, which all exchanges share, and then throws
+    /// `SharedStoreLockError.cancelled`.
     private func withStoreLock<T>(_ body: () throws -> T) throws -> T {
         let isCoolingDown = cooldownEnd.map { ContinuousClock.now < $0 } ?? false
+        let timeout: TimeInterval? = pendingSaves.lockDeadline == nil ? (isCoolingDown ? 0 : lockTimeout) : nil
+        // Asked again for every attempt, because the drain may begin while this is waiting.
+        let shouldCancel = { [pendingSaves] in pendingSaves.lockDeadline.map { $0 <= .now } ?? false }
         do {
-            return try SharedStoreLock.withLock(lockURL: lockURL, timeout: isCoolingDown ? 0 : lockTimeout) {
+            return try SharedStoreLock.withLock(lockURL: lockURL, timeout: timeout, shouldCancel: shouldCancel) {
                 cooldownEnd = nil
                 return try body()
             }
@@ -231,9 +249,10 @@ final class RecordStore: @unchecked Sendable {
 
     /// Continues until every limit is met, even if no further exchange arrives. The lock is free between two passes, so
     /// the app is not kept waiting. This ends, because more is only expected after a pass that deleted or measured something.
-    /// A pass that fails or cannot get the lock in time also ends it, and the next exchange tries again.
+    /// A pass that fails or cannot get the lock in time also ends it, and the next exchange tries again. So does a drain:
+    /// the next run of the tunnel continues.
     private func scheduleFollowUp() {
-        guard !isFollowUpScheduled else { return }
+        guard !isFollowUpScheduled, pendingSaves.lockDeadline == nil else { return }
         isFollowUpScheduled = true
         let notifier = HistoryChangeNotifier.shared
         writer.queue.asyncAfter(deadline: .now() + (followUpDelay / .seconds(1))) { [weak self] in
@@ -245,7 +264,7 @@ final class RecordStore: @unchecked Sendable {
 
     private func continueFollowUp() {
         isFollowUpScheduled = false
-        if runFollowUp() {
+        if pendingSaves.lockDeadline == nil, runFollowUp() {
             scheduleFollowUp()
         }
     }
@@ -259,6 +278,9 @@ final class RecordStore: @unchecked Sendable {
             }
             HistoryChangeNotifier.shared.historyDidChange()
             return retention.hasMore
+        } catch SharedStoreLockError.cancelled {
+            // Nothing is wrong with the history, the tunnel is stopping.
+            return false
         } catch {
             ProxyRecorder.setRecordingError(.retentionFailed, in: defaults)
             return false
@@ -298,5 +320,35 @@ final class RecordStore: @unchecked Sendable {
         let freed = try ProxyRecorder.pruneOldest(freeing: total - target, in: context, save: operations.save)
         estimatedBytes = total - freed.bytes
         return hasUnmeasuredRecords || (freed.records > 0 && total - freed.bytes > maxTotalBytes)
+    }
+}
+
+// MARK: - Shutdown
+
+extension RecordStore {
+    /// Accepts no more exchanges and waits until the ones before are saved, but not beyond `deadline`. Used when the tunnel
+    /// stops, because its process may be suspended or end right afterwards.
+    ///
+    /// Every exchange that is given up is counted as dropped before this returns. That includes one whose save is still
+    /// running at `deadline`: whether it succeeds is unknown then, and a loss must not go unnoticed.
+    /// - Parameter lockDeadline: When to stop waiting for the lock of the history. Somewhat before `deadline`, so that the
+    ///   save that is running can end by itself.
+    func drain(lockDeadline: ContinuousClock.Instant, deadline: ContinuousClock.Instant) async {
+        pendingSaves.close(lockDeadline: lockDeadline)
+        if await writer.queue.finishesPendingWork(by: lockDeadline) {
+            return
+        }
+        flagAbandoned(pendingSaves.abandon(includingStarted: false))
+        if await writer.queue.finishesPendingWork(by: deadline) {
+            return
+        }
+        flagAbandoned(pendingSaves.abandon(includingStarted: true))
+    }
+
+    /// Without consent nothing would have been saved, which is not a loss.
+    private func flagAbandoned(_ saves: [PendingSaves.Save]) {
+        for save in saves where save.isConsentGranted() {
+            ProxyRecorder.flagLostExchange(.saveFailed, isCounted: save.isCounted, in: defaults)
+        }
     }
 }

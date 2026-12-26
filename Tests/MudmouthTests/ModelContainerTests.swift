@@ -114,6 +114,44 @@ public final class ModelContainerTests: XCTestCase {
         XCTAssertEqual(try context.fetch(FetchDescriptor<RecordGroup>()).map(\.records.count), [2])
     }
 
+    func testResettingWaitsForTheLockAndDeletesNothingWithoutIt() throws {
+        let url = try makeStoreURL()
+        let directory = url.deletingLastPathComponent()
+        let cache = SharedContainerCache()
+        let opened = try ModelContainer.openShared(in: cache, directory: { directory })
+        opened.mainContext.insert(RecordGroup(host: "example.com", records: []))
+        try opened.mainContext.save()
+
+        // Another process is writing.
+        let lockURL = directory.appendingPathComponent("mudmouth-store.lock")
+        let lock = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(lock, 0)
+        XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+        XCTAssertThrowsError(try ModelContainer.resetSharedStore(in: cache, directory: directory, lockTimeout: 0.1)) { error in
+            XCTAssertEqual(error as? SharedStoreLockError, .lockTimeout)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        // The store is still there, so it must not be opened a second time either.
+        XCTAssertIdentical(try ModelContainer.openShared(in: cache, directory: { directory }), opened)
+        XCTAssertEqual(try opened.makeContext().fetchCount(FetchDescriptor<RecordGroup>()), 1)
+
+        // It finishes while the reset is waiting.
+        let isReleased = TestFlag(false)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+            isReleased.isOn = true
+            close(lock)
+        }
+        try ModelContainer.resetSharedStore(in: cache, directory: directory)
+        XCTAssertTrue(isReleased.isOn)
+        for suffix in ["", "-wal", "-shm"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path + suffix), suffix)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lockURL.path))
+        let reopened = try ModelContainer.openShared(in: cache, directory: { directory })
+        XCTAssertNotIdentical(reopened, opened)
+        XCTAssertEqual(try reopened.makeContext().fetchCount(FetchDescriptor<RecordGroup>()), 0)
+    }
+
     private func makeStoreURL() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MudmouthTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

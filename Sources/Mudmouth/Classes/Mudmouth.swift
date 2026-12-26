@@ -150,7 +150,8 @@ public final class Mudmouth {
 
     /// VPNトンネルを開始する
     /// - Parameter options: キャプチャ対象。既定値はなく、必ず利用者が設定したホストを呼び出し側から渡す
-    public func startVPNTunnel(options: [ProxyOption]) async throws {
+    /// - Parameter shouldStart: VPN構成の読み込みと保存を待った後、開始する直前に確認する。`false`なら何も開始せず、エラーにもしない
+    public func startVPNTunnel(options: [ProxyOption], shouldStart: (@MainActor () -> Bool)? = nil) async throws {
         try CaptureAuthorization.requireConsent()
         SwiftyLogger.debug("Interceptor: Starting VPN Tunnel")
         // 一応マネージャーがあるかをチェックする
@@ -174,6 +175,10 @@ public final class Mudmouth {
         // サイト用の証明書をパスワードに同梱し、アプリに渡す
         // ついでにターゲット情報も渡す
         // ターゲットに合致したときにキャプチャしたパケットを渡す仕組み
+        // NOTE: ここから開始するまでの間に`await`を挟まないこと
+        if let shouldStart, !shouldStart() {
+            return
+        }
         try CaptureAuthorization.requireConsent()
         try manager.connection.startVPNTunnel(options: [
             NEVPNConnectionProxyTargets: options.data as NSObject,

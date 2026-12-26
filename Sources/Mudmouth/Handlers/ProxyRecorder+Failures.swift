@@ -53,6 +53,21 @@ extension ProxyRecorder {
         failuresQueue.async { flushFailures(of: log, notifier: notifier) }
     }
 
+    /// Writes what is pending now instead of after the cooldown. Returns once that is done, or at `deadline`. Failures that
+    /// could not be written until `lockDeadline` stay pending, for as long as the process lives.
+    static func drainFailures(
+        in log: CaptureFailureLog, lockDeadline: ContinuousClock.Instant, deadline: ContinuousClock.Instant,
+    ) async {
+        guard log.pending.isBusy else { return }
+        let notifier = HistoryChangeNotifier.shared
+        log.pending.drainDeadline = lockDeadline
+        // A retry that is scheduled already finds nothing left to do.
+        failuresQueue.async { flushFailures(of: log, notifier: notifier) }
+        _ = await failuresQueue.finishesPendingWork(by: deadline)
+        // The log is shared with the next run of the tunnel, which must not be cut short.
+        log.pending.drainDeadline = nil
+    }
+
     private static func flushFailures(of log: CaptureFailureLog, notifier: HistoryChangeNotifier) {
         while let failures = log.pending.take() {
             do {
@@ -66,7 +81,8 @@ extension ProxyRecorder {
                 }
                 return
             } catch {
-                // For example no container, a file that cannot be read or a damaged marker. Tried again with the next failure.
+                // For example no container, a file that cannot be read, a damaged marker or a drain that ran out of time.
+                // Tried again with the next failure.
                 log.pending.putBack(failures, isRetrying: false)
                 return
             }

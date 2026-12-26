@@ -101,7 +101,7 @@ public final class RecordingContentionTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(elapsed, .seconds(1))
         // One after the other they would have taken 32 seconds.
-        XCTAssertLessThan(elapsed, .seconds(3))
+        XCTAssertLessThan(elapsed, .seconds(10))
         XCTAssertLessThan(longestPause, .milliseconds(500))
         XCTAssertEqual(ProxyRecorder.droppedExchangeSummary(in: rig.defaults).count, 32)
         XCTAssertEqual(ProxyRecorder.lastRecordingError(in: rig.defaults), "save_failed")

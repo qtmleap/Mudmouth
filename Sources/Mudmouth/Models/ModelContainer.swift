@@ -84,8 +84,11 @@ public extension ModelContainer {
 
     /// Permanently deletes the capture history. Never called automatically: only on an explicit user request,
     /// while the tunnel is stopped. Containers opened earlier must not be used afterwards.
+    ///
+    /// Must not be called while holding the `SharedStoreLock` of the store. Blocks the calling thread for up to 5 seconds
+    /// while someone else holds it, then throws `SharedStoreLockError.lockTimeout` without deleting anything.
     static func resetSharedStore() throws {
-        try sharedCache.reset { try removeStore(at: storeURL(in: sharedDirectory())) }
+        try resetSharedStore(in: sharedCache, directory: sharedDirectory())
     }
 }
 
@@ -103,6 +106,15 @@ extension ModelContainer {
         in cache: SharedContainerCache, directory: () throws -> URL, backupExclusion: BackupExclusion = .init(),
     ) throws -> ModelContainer {
         try cache.container { try open(at: storeURL(in: directory()), backupExclusion: backupExclusion) }
+    }
+
+    /// The lock comes first: without it the files stay, and so must the container that is open for them. Whoever holds it
+    /// may also be opening the store, so waiting for it while the cache is locked could block both.
+    static func resetSharedStore(in cache: SharedContainerCache, directory: URL, lockTimeout: TimeInterval = 5.0) throws {
+        let lockURL = try SharedStoreLock.defaultURL(findDirectory: { directory })
+        try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) {
+            try cache.reset { try removeStore(at: storeURL(in: directory)) }
+        }
     }
 
     private static func sharedDirectory() throws -> URL {

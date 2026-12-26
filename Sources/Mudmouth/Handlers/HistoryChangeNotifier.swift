@@ -66,10 +66,22 @@ final class HistoryChangeNotifier: Sendable {
         }
     }
 
+    /// Announces a change that still waits for the end of the interval right away, because the process may end before.
+    func flush() {
+        postScheduled()
+    }
+
     private func postScheduled() {
-        // Reset before posting, so a change that arrives meanwhile is announced again.
-        state.withLock { $0 = State(postedAt: now()) }
-        post()
+        let isPending = state.withLock { state in
+            // Already announced by `flush()`.
+            guard state.isScheduled else { return false }
+            // Reset before posting, so a change that arrives meanwhile is announced again.
+            state = State(postedAt: now())
+            return true
+        }
+        if isPending {
+            post()
+        }
     }
 
     private static func postDarwinNotification() {
