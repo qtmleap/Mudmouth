@@ -52,9 +52,18 @@ struct CAIdentity: Sendable {
     }
 }
 
+/// CA秘密鍵と証明書を一つのKeychain項目として保存する形式
+struct CAIdentityBundle: Codable {
+    let certificateDER: Data
+    let privateKeyDER: Data
+}
+
 /// CAの読み込み・移行・生成・保存を行う
 /// NOTE: 新規生成するのは、ローカルと旧領域の両方に項目が存在しないと確認できた場合だけ
 struct CAIdentityStore: Sendable {
+    /// 秘密鍵と証明書をまとめた項目。一度の操作で書き込むので、途中で強制終了しても片方だけが新しくなることはない
+    static let identityKey = "caIdentity"
+    /// 以前のバージョンが別々に保存した項目。読み出しと削除だけを行う
     static let privateKeyKey = "privateKey"
     static let certificateKey = "certificate"
 
@@ -76,10 +85,10 @@ struct CAIdentityStore: Sendable {
     }
 
     func loadOrCreate() throws(CAIdentityError) -> CAIdentity {
-        if let identity = try load(using: storage.readData(forKey:)) {
+        if let identity = try loadStored() {
             return identity
         }
-        if let identity = try load(using: storage.readLegacyData(forKey:)) {
+        if let identity = try loadSeparateItems(using: storage.readLegacyData(forKey:)) {
             SwiftyLogger.info("Migrating CA identity to the device-only keychain")
             try save(identity)
             return identity
@@ -88,7 +97,22 @@ struct CAIdentityStore: Sendable {
         return try regenerate()
     }
 
-    /// 新しいCAを生成して保存する。保存に失敗した場合は以前の項目へ戻す
+    /// この端末に保存済みのCAを読み込む。項目が一つも存在しない場合だけnilを返す
+    /// NOTE: まとめた項目があれば必ずそれを使う。別々の項目は削除しきれなかった古いCAのことがあるので、破損していても使わない
+    func loadStored() throws(CAIdentityError) -> CAIdentity? {
+        guard let data = try read(Self.identityKey, using: storage.readData(forKey:)) else {
+            return try loadSeparateItems(using: storage.readData(forKey:))
+        }
+        let bundle: CAIdentityBundle
+        do {
+            bundle = try PropertyListDecoder().decode(CAIdentityBundle.self, from: data)
+        } catch {
+            throw .corruptedIdentity(reason: String(describing: error))
+        }
+        return try makeIdentity(privateKeyDER: bundle.privateKeyDER, certificateDER: bundle.certificateDER)
+    }
+
+    /// 新しいCAを生成して保存する。保存に失敗した場合は以前の項目がそのまま残る
     func regenerate() throws(CAIdentityError) -> CAIdentity {
         let privateKey: Certificate.PrivateKey = .default
         let identity: CAIdentity
@@ -105,36 +129,35 @@ struct CAIdentityStore: Sendable {
         guard identity.isValid else {
             throw .keyCertificateMismatch
         }
-        // NOTE: 以前の値を読み取れない場合はロールバックできないので書き込まない
-        let previousKey = try read(Self.privateKeyKey, using: storage.readData(forKey:))
+        // NOTE: 端末ロック中などで以前の値を読み取れない場合は書き込まない
+        _ = try read(Self.identityKey, using: storage.readData(forKey:))
         do {
-            try storage.writeData(identity.privateKey.derRepresentation, forKey: Self.privateKeyKey)
+            let bundle = CAIdentityBundle(
+                certificateDER: identity.certificate.derRepresentation, privateKeyDER: identity.privateKey.derRepresentation,
+            )
+            let encoder = PropertyListEncoder()
+            encoder.outputFormat = .binary
+            try storage.writeData(encoder.encode(bundle), forKey: Self.identityKey)
         } catch {
             throw .storageWriteFailed(underlyingDescription: error.localizedDescription)
         }
-        do {
-            try storage.writeData(identity.certificate.derRepresentation, forKey: Self.certificateKey)
-        } catch {
-            restorePrivateKey(previousKey)
-            throw .storageWriteFailed(underlyingDescription: error.localizedDescription)
-        }
+        // NOTE: 必ずまとめた項目を書き込んだ後に行う。先に削除すると、途中で強制終了したときにCAを失う
+        deleteSeparateItems()
     }
 
-    private func restorePrivateKey(_ previousKey: Data?) {
-        do {
-            if let previousKey {
-                try storage.writeData(previousKey, forKey: Self.privateKeyKey)
-            } else {
-                try storage.deleteData(forKey: Self.privateKeyKey)
+    /// 残っていても読み込みには使われないので、失敗しても保存は成功として扱う。次に保存するときにもう一度削除する
+    private func deleteSeparateItems() {
+        for key in [Self.privateKeyKey, Self.certificateKey] {
+            do {
+                try storage.deleteData(forKey: key)
+            } catch {
+                SwiftyLogger.error("Failed to delete the replaced CA item \(key): \(error.localizedDescription)")
             }
-        } catch {
-            // 次回の読み込みで不整合として検出される
-            SwiftyLogger.error("Failed to roll back the CA private key: \(error.localizedDescription)")
         }
     }
 
-    /// 両方の項目が存在しない場合だけnilを返す
-    private func load(using reader: (String) throws -> Data?) throws(CAIdentityError) -> CAIdentity? {
+    /// 以前のバージョンの項目を読み込む。両方の項目が存在しない場合だけnilを返す
+    private func loadSeparateItems(using reader: (String) throws -> Data?) throws(CAIdentityError) -> CAIdentity? {
         let keyData = try read(Self.privateKeyKey, using: reader)
         let certificateData = try read(Self.certificateKey, using: reader)
         if keyData == nil, certificateData == nil {
@@ -143,9 +166,13 @@ struct CAIdentityStore: Sendable {
         guard let keyData, let certificateData else {
             throw .keyCertificateMismatch
         }
+        return try makeIdentity(privateKeyDER: keyData, certificateDER: certificateData)
+    }
+
+    private func makeIdentity(privateKeyDER: Data, certificateDER: Data) throws(CAIdentityError) -> CAIdentity {
         let identity: CAIdentity
         do {
-            identity = try .init(privateKey: .init(derBytes: keyData.bytes), certificate: .init(derEncoded: certificateData.bytes))
+            identity = try .init(privateKey: .init(derBytes: privateKeyDER.bytes), certificate: .init(derEncoded: certificateDER.bytes))
         } catch {
             throw .corruptedIdentity(reason: String(describing: error))
         }

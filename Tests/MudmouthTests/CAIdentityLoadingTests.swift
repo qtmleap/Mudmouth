@@ -152,8 +152,8 @@ public final class CAIdentityLoadingTests: XCTestCase {
         let result = await status.value
         XCTAssertTrue(result.isTrusted)
         XCTAssertTrue(mudmouth.isTrusted)
-        // Two would mean that a second CA was generated.
-        XCTAssertEqual(storage.writes, 2)
+        // More would mean that a second CA was generated.
+        XCTAssertEqual(storage.writes, 1)
         XCTAssertFalse(storage.ranOnMainThread)
     }
 
@@ -187,9 +187,10 @@ public final class CAIdentityLoadingTests: XCTestCase {
         let loaded = try await load.value.get()
         try await regeneration.value
         XCTAssertNotEqual(mudmouth.certificate, loaded.certificate)
-        XCTAssertEqual(mudmouth.certificate?.derRepresentation, storage.items[CAIdentityStore.certificateKey])
+        let stored = try CAIdentityStore(storage: storage, permittedDNSDomains: []).loadStored()
+        XCTAssertEqual(mudmouth.certificate, stored?.certificate)
         XCTAssertTrue(mudmouth.isCAIdentityValid)
-        XCTAssertEqual(storage.writes, 4)
+        XCTAssertEqual(storage.writes, 2)
     }
 
     /// The app uses the shared one next to those it creates itself.
@@ -200,7 +201,7 @@ public final class CAIdentityLoadingTests: XCTestCase {
         _ = try await (loads.0.value.get(), loads.1.value.get())
         XCTAssertNotNil(first.certificate)
         XCTAssertEqual(first.certificate, second.certificate)
-        XCTAssertEqual(storage.writes, 2)
+        XCTAssertEqual(storage.writes, 1)
     }
 
     // MARK: - Helpers

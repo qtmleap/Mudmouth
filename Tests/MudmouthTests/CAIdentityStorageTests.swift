@@ -18,6 +18,8 @@ private final class MockCAIdentityStorage: CAIdentityStorage, @unchecked Sendabl
     var legacyReadError: Status?
     /// 書き込みに失敗させるキー
     var failingWriteKey: String?
+    /// これより後の書き込みと削除は反映されない。プロセスがそこで強制終了した場合と同じ状態になる
+    var remainingChanges = Int.max
     private(set) var writeCount = 0
 
     func readData(forKey key: String) throws -> Data? {
@@ -32,11 +34,20 @@ private final class MockCAIdentityStorage: CAIdentityStorage, @unchecked Sendabl
         if key == failingWriteKey {
             throw Status.diskFull
         }
+        try change()
         local[key] = data
     }
 
     func deleteData(forKey key: String) throws {
+        try change()
         local[key] = nil
+    }
+
+    private func change() throws {
+        guard remainingChanges > 0 else {
+            throw Status.notAvailable
+        }
+        remainingChanges -= 1
     }
 
     func readLegacyData(forKey key: String) throws -> Data? {
@@ -61,11 +72,11 @@ public final class CAIdentityStorageTests: XCTestCase {
         XCTAssertNil(try certificate.extensions.nameConstraints)
         XCTAssertTrue(mudmouth.isCAIdentityValid)
         XCTAssertNil(mudmouth.caLoadError)
-        XCTAssertEqual(storage.writeCount, 2)
+        XCTAssertEqual(storage.writeCount, 1)
         // 次回起動時は保存済みのCAをそのまま使う
         let next = await makeMudmouth()
         XCTAssertEqual(next.certificate, certificate)
-        XCTAssertEqual(storage.writeCount, 2)
+        XCTAssertEqual(storage.writeCount, 1)
     }
 
     func testPermittedDomainsAreInjectable() async throws {
@@ -151,7 +162,10 @@ public final class CAIdentityStorageTests: XCTestCase {
 
         let mudmouth = await makeMudmouth()
         XCTAssertEqual(mudmouth.certificate?.derRepresentation, storage.legacy["certificate"])
-        XCTAssertEqual(storage.local, storage.legacy)
+        XCTAssertEqual(try storedCertificate(), mudmouth.certificate)
+        XCTAssertEqual(Array(storage.local.keys), ["caIdentity"])
+        // 他の端末がまだ使っているかもしれないので、同期項目は残す
+        XCTAssertEqual(storage.legacy.count, 2)
     }
 
     func testLegacyIdentityIsIgnoredWhileKeychainIsUnavailable() async throws {
@@ -170,22 +184,22 @@ public final class CAIdentityStorageTests: XCTestCase {
         XCTAssertTrue(storage.local.isEmpty)
     }
 
-    // MARK: - Rollback
+    // MARK: - Replacement
 
     func testRegenerationReplacesIdentity() async throws {
         let mudmouth = await makeMudmouth()
         let previous = mudmouth.certificate
         try await mudmouth.regenerateCAKeyPair()
         XCTAssertNotEqual(mudmouth.certificate, previous)
-        XCTAssertEqual(mudmouth.certificate?.derRepresentation, storage.local["certificate"])
+        XCTAssertEqual(mudmouth.certificate, try storedCertificate())
         XCTAssertTrue(mudmouth.isCAIdentityValid)
     }
 
-    func testPartialWriteRollsBackToPreviousIdentity() async throws {
+    func testFailedWriteKeepsPreviousIdentity() async throws {
         let mudmouth = await makeMudmouth()
         let certificate = try XCTUnwrap(mudmouth.certificate)
         let stored = storage.local
-        storage.failingWriteKey = "certificate"
+        storage.failingWriteKey = "caIdentity"
 
         await assertRegenerationFails(mudmouth) { error in
             guard case .storageWriteFailed = error else {
@@ -197,11 +211,125 @@ public final class CAIdentityStorageTests: XCTestCase {
         XCTAssertTrue(mudmouth.isCAIdentityValid)
     }
 
-    func testPartialWriteOnFirstLaunchLeavesNoOrphanKey() async {
-        storage.failingWriteKey = "certificate"
+    func testFailedWriteOnFirstLaunchLeavesNoItem() async {
+        storage.failingWriteKey = "caIdentity"
         let unloaded = await makeMudmouth()
         XCTAssertNil(unloaded.certificate)
         XCTAssertTrue(storage.local.isEmpty)
+    }
+
+    // MARK: - Single item
+
+    func testIdentityIsStoredAsOneItem() async throws {
+        let first = await makeMudmouth()
+        let certificate = try XCTUnwrap(first.certificate)
+        XCTAssertEqual(Array(storage.local.keys), ["caIdentity"])
+        XCTAssertEqual(storage.writeCount, 1)
+
+        let next = await makeMudmouth()
+        XCTAssertEqual(next.certificate, certificate)
+        XCTAssertTrue(next.isCAIdentityValid)
+        try await next.regenerateCAKeyPair()
+        XCTAssertEqual(Array(storage.local.keys), ["caIdentity"])
+        XCTAssertEqual(storage.writeCount, 2)
+        let last = await makeMudmouth()
+        XCTAssertNotEqual(last.certificate, certificate)
+        XCTAssertEqual(last.certificate, next.certificate)
+    }
+
+    func testSeparateItemsAreUsedUntilTheIdentityIsReplaced() async throws {
+        let items = try makeItems()
+        storage.local = items
+        let mudmouth = await makeMudmouth()
+        XCTAssertEqual(mudmouth.certificate?.derRepresentation, items["certificate"])
+        XCTAssertTrue(mudmouth.isCAIdentityValid)
+        XCTAssertEqual(storage.local, items)
+        XCTAssertEqual(try X509Proxy(storage: storage).storedCertificate(), mudmouth.certificate)
+
+        try await mudmouth.regenerateCAKeyPair()
+        XCTAssertEqual(Array(storage.local.keys), ["caIdentity"])
+        let next = await makeMudmouth()
+        XCTAssertEqual(next.certificate, mudmouth.certificate)
+        XCTAssertNotEqual(next.certificate?.derRepresentation, items["certificate"])
+    }
+
+    /// 利用者がダウンロードして信頼する証明書は、通信の復号に使うCAのものでなければならない
+    func testCertificateServerUsesTheStoredIdentity() async throws {
+        let proxy = X509Proxy(storage: storage)
+        XCTAssertThrowsError(try proxy.storedCertificate()) { error in
+            guard case CAIdentityError.caUnavailable = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertEqual(storage.writeCount, 0)
+        let mudmouth = await makeMudmouth()
+        XCTAssertEqual(try proxy.storedCertificate(), mudmouth.certificate)
+        // 削除しきれなかった古い項目は使わない
+        try storage.local.merge(makeItems()) { $1 }
+        XCTAssertEqual(try proxy.storedCertificate(), mudmouth.certificate)
+    }
+
+    func testDamagedItemIsReportedInsteadOfUsingLeftovers() async throws {
+        storage.local = try makeItems()
+        storage.local["caIdentity"] = Data([0xDE, 0xAD, 0xBE, 0xEF])
+        let stored = storage.local
+        let mudmouth = await makeMudmouth()
+        guard case .corruptedIdentity = mudmouth.caLoadError else {
+            return XCTFail("Unexpected error: \(String(describing: mudmouth.caLoadError))")
+        }
+        XCTAssertNil(mudmouth.certificate)
+        XCTAssertEqual(storage.local, stored)
+
+        let (first, second) = try (makeItems(), makeItems())
+        storage.local["caIdentity"] = try PropertyListEncoder().encode([
+            "certificateDER": first["certificate"], "privateKeyDER": second["privateKey"],
+        ])
+        await assertMismatch(makeMudmouth())
+    }
+
+    // MARK: - Interruption
+
+    /// 書き込みと削除のどの時点で強制終了しても、次回の起動では以前か新しいCAのどちらかを読み込める
+    func testInterruptedReplacementLeavesAValidIdentity() async throws {
+        let separate = try makeItems()
+        _ = await makeMudmouth()
+        let single = storage.local
+        // 最後の一つは、前回も削除の途中で強制終了した状態
+        let starts = try [separate, single, single.merging(makeItems()) { $1 }]
+        for (index, start) in starts.enumerated() {
+            for changes in 0 ... 3 {
+                storage.local = start
+                storage.remainingChanges = .max
+                let mudmouth = await makeMudmouth()
+                let previous = try XCTUnwrap(mudmouth.certificate)
+                storage.remainingChanges = changes
+                try? await mudmouth.regenerateCAKeyPair()
+
+                storage.remainingChanges = .max
+                let next = await makeMudmouth()
+                let context = "start \(index), \(changes) changes"
+                XCTAssertNil(next.caLoadError, context)
+                XCTAssertTrue(next.isCAIdentityValid, context)
+                XCTAssertEqual(next.certificate, mudmouth.certificate, context)
+                XCTAssertEqual(next.certificate == previous, changes == 0, context)
+                // 残った項目は次の保存で削除される
+                try await next.regenerateCAKeyPair()
+                XCTAssertEqual(Array(storage.local.keys), ["caIdentity"], context)
+            }
+        }
+    }
+
+    func testInterruptedMigrationIsRepeated() async throws {
+        storage.legacy = try makeItems()
+        for changes in 0 ... 3 {
+            storage.local = [:]
+            storage.remainingChanges = changes
+            _ = await makeMudmouth()
+            storage.remainingChanges = .max
+            let next = await makeMudmouth()
+            XCTAssertEqual(next.certificate?.derRepresentation, storage.legacy["certificate"])
+            XCTAssertTrue(next.isCAIdentityValid)
+        }
     }
 
     // MARK: - Trust probe
@@ -224,6 +352,10 @@ public final class CAIdentityStorageTests: XCTestCase {
         let mudmouth = Mudmouth(storage: storage, permittedDNSDomains: permittedDNSDomains, observeLifecycle: false)
         await mudmouth.reloadCAIdentity().value
         return mudmouth
+    }
+
+    private func storedCertificate() throws -> Certificate? {
+        try CAIdentityStore(storage: storage, permittedDNSDomains: []).loadStored()?.certificate
     }
 
     private func makeItems() throws -> [String: Data] {

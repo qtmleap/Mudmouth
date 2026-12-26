@@ -61,12 +61,13 @@ extension ProxyRecorder {
     ) async {
         guard log.pending.isBusy else { return }
         let notifier = HistoryChangeNotifier.shared
-        log.pending.drainDeadline = lockDeadline
+        // The log is shared with the other runs of the tunnel. One that is ending too keeps its own deadline, and one that
+        // goes on must not be cut short afterwards.
+        let drain = log.pending.beginDrain(until: lockDeadline)
+        defer { log.pending.endDrain(drain) }
         // A retry that is scheduled already finds nothing left to do.
         failuresQueue.async { flushFailures(of: log, notifier: notifier) }
         _ = await failuresQueue.finishesPendingWork(by: deadline)
-        // The log is shared with the next run of the tunnel, which must not be cut short.
-        log.pending.drainDeadline = nil
     }
 
     private static func flushFailures(of log: CaptureFailureLog, notifier: HistoryChangeNotifier) {

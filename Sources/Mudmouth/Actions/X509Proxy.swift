@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import KeychainAccess
 import NIOCore
 import NIOHTTP1
 import NIOPosix
@@ -20,7 +19,7 @@ public class X509Proxy: ChannelInboundHandler, @unchecked Sendable {
     public typealias InboundIn = HTTPServerRequestPart
     public typealias OutboundOut = HTTPServerResponsePart
 
-    private let keychain: Keychain = .deviceOnly(service: Bundle.main.bundleIdentifier!)
+    private let storage: any CAIdentityStorage
     private let port: Int = 8_888
     public var url: URL {
         .init(string: "http://127.0.0.1:\(port)")!
@@ -41,7 +40,7 @@ public class X509Proxy: ChannelInboundHandler, @unchecked Sendable {
         try CaptureAuthorization.requireConsent()
         guard let generation = channels.begin() else { return }
         do {
-            let certificate = try keychain.getCertificate()
+            let certificate = try storedCertificate()
             let listener = try ServerBootstrap(group: group)
                 .serverChannelOption(ChannelOptions.socket(SOL_SOCKET, SO_REUSEADDR), value: 1)
                 .childChannelOption(ChannelOptions.socket(SOL_SOCKET, SO_REUSEADDR), value: 1)
@@ -92,7 +91,18 @@ public class X509Proxy: ChannelInboundHandler, @unchecked Sendable {
         }
     }
 
-    init() {}
+    /// The certificate of the CA that is in use, wherever this or an earlier version stored it. Never creates one.
+    func storedCertificate() throws -> Certificate {
+        let store = CAIdentityStore(storage: storage, permittedDNSDomains: [])
+        guard let identity = try store.loadStored() else {
+            throw CAIdentityError.caUnavailable
+        }
+        return identity.certificate
+    }
+
+    init(storage: any CAIdentityStorage = KeychainCAIdentityStorage(service: Bundle.main.bundleIdentifier!)) {
+        self.storage = storage
+    }
 }
 
 public extension X509Proxy {

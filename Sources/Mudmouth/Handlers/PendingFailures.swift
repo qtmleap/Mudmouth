@@ -5,6 +5,7 @@
 //  Copyright © 2025 QuantumLeap, Corporation. All rights reserved.
 //
 
+import Foundation
 import os
 
 /// A failure that is not written yet.
@@ -21,7 +22,8 @@ final class PendingFailures: Sendable {
         var failures: [PendingFailure] = []
         var latestClear = CaptureFailureLog.ClearMarker()
         var isFlushing = false
-        var drainDeadline: ContinuousClock.Instant?
+        /// By the drain it belongs to. The log is shared by all runs of the tunnel, so several may be ending at once.
+        var drainDeadlines: [UUID: ContinuousClock.Instant] = [:]
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -31,10 +33,24 @@ final class PendingFailures: Sendable {
     /// Something is waiting to be written, or being written right now.
     var isBusy: Bool { state.withLock { $0.isFlushing || !$0.failures.isEmpty } }
 
-    /// When the flush has to give up waiting for the lock, while the tunnel is stopping. `nil` otherwise.
+    /// When the flush has to give up waiting for the lock, while a run of the tunnel is stopping. `nil` otherwise.
+    ///
+    /// The latest one of all drains, because one flush writes the failures of every run. Giving up at the earliest would cut
+    /// the others short, and does not help the drain it belongs to: that one returns in time without the flush.
     var drainDeadline: ContinuousClock.Instant? {
-        get { state.withLock { $0.drainDeadline } }
-        set { state.withLock { $0.drainDeadline = newValue } }
+        state.withLock { $0.drainDeadlines.values.max() }
+    }
+
+    /// Has the flush wait for the lock until `deadline`, whatever other drains do, until `endDrain(_:)` gets the result.
+    func beginDrain(until deadline: ContinuousClock.Instant) -> UUID {
+        let id = UUID()
+        state.withLock { $0.drainDeadlines[id] = deadline }
+        return id
+    }
+
+    /// Leaves the deadlines of the other drains in place.
+    func endDrain(_ id: UUID) {
+        state.withLock { $0.drainDeadlines[id] = nil }
     }
 
     /// Never waits for the lock of the log or the disk. Returns whether the caller has to schedule a flush.

@@ -9,8 +9,6 @@
 import Foundation
 import KeychainAccess
 import Security
-import SwiftASN1
-import X509
 
 /// CA秘密鍵と証明書の保存先
 /// NOTE: 項目が存在しない場合だけnilを返し、それ以外の失敗は必ずthrowする
@@ -38,7 +36,7 @@ struct KeychainCAIdentityStorage: CAIdentityStorage {
     }
 
     /// NOTE: KeychainAccessの更新処理は常に同期項目も対象にするため、そのまま使うと
-    /// 旧項目を書き換えてしまい(ロールバックで唯一の鍵を失う)、両方存在する場合はerrSecDuplicateItemで失敗する
+    /// 旧項目を書き換えてしまい、両方存在する場合はerrSecDuplicateItemで失敗する
     func writeData(_ data: Data, forKey key: String) throws {
         guard try readData(forKey: key) != nil else {
             try localKeychain.set(data, key: key, ignoringAttributeSynchronizable: false)
@@ -73,14 +71,5 @@ extension Keychain {
     /// この端末のみに保存するKeychain
     static func deviceOnly(service: String) -> Keychain {
         Keychain(service: service).synchronizable(false).accessibility(.afterFirstUnlockThisDeviceOnly)
-    }
-
-    /// CA証明書
-    func getCertificate() throws -> Certificate {
-        guard let data: Data = try getData(CAIdentityStore.certificateKey, ignoringAttributeSynchronizable: false)
-        else {
-            throw DecodingError.valueNotFound(Certificate.self, .init(codingPath: [], debugDescription: ""))
-        }
-        return try .init(derEncoded: DER.parse([UInt8](data)))
     }
 }

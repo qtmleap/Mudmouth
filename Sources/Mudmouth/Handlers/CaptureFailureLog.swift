@@ -204,11 +204,13 @@ struct CaptureFailureLog: Sendable {
     /// Adds the failures, oldest first, except for those that happened before the log was cleared or both files were lost, or
     /// for which that is not known. Returns whether any was added. Throws without adding any when the marker file is damaged
     /// or cannot be read, until the next clear replaces it, and `SharedStoreLockError.lockTimeout` when the lock stays taken.
-    /// While the pending failures are drained, the lock is waited for until their deadline instead, after which this throws
-    /// `SharedStoreLockError.cancelled`.
+    /// While the pending failures are drained, the lock is waited for until the latest deadline instead, after which this throws
+    /// `SharedStoreLockError.cancelled`. The wait always has an end, even if the drains are over before.
     func append(_ failures: [PendingFailure]) throws -> Bool {
         let files = try findFiles()
-        let timeout = pending.drainDeadline == nil ? appendTimeout : nil
+        // Long enough for the drains that began before. One that begins later schedules a flush of its own.
+        let untilDrained = pending.drainDeadline.map { ContinuousClock.now.duration(to: $0) / .seconds(1) } ?? 0
+        let timeout = max(appendTimeout, untilDrained)
         // Asked again for every attempt, because the drain may begin while this is waiting.
         let shouldCancel = { pending.drainDeadline.map { $0 <= .now } ?? false }
         return try SharedStoreLock.withLock(lockURL: files.lockURL, timeout: timeout, shouldCancel: shouldCancel) {
