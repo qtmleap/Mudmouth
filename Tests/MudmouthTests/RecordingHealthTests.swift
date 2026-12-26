@@ -56,6 +56,7 @@ public final class RecordingHealthTests: XCTestCase {
         let budget = RecordingBudget(maxExchanges: 1)
         let consent = TestFlag(true)
         let stores = RecordStoreProvider(defaults: defaults, open: { container }, budget: budget, failures: failures)
+        ProxyRecorder.failuresQueue.sync {}
         let recorder = ProxyRecorder(options: [option(host)], stores: stores) { consent.isOn }
         let loop = EmbeddedEventLoop()
 
