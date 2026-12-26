@@ -137,6 +137,8 @@ final class FakeProcessor: HTTPPluginProcessing, @unchecked Sendable {
     /// Runs after a phase decided its result and before it returns (used to revoke mid-flight).
     var afterProcess: (@Sendable (HTTPPluginPhase) -> Void)?
     /// Attached to every enter result.
+    var isResultAuthorized: (@Sendable () async -> Bool)?
+    /// Attached to every enter result.
     var onAccept: (@Sendable () -> Void)?
     /// Suspends the authorization check with this number (from 1). Such a check also answers after it was cancelled.
     var holdCheck: (@Sendable (Int) async -> Void)?
@@ -264,7 +266,9 @@ final class FakeProcessor: HTTPPluginProcessing, @unchecked Sendable {
     func processEnter(
         _ phase: HTTPPluginPhase, request: HTTPPluginRequest, response: HTTPPluginResponse?,
     ) async throws -> HTTPPluginEnterResult {
-        try await HTTPPluginEnterResult(body: process(phase, request: request, response: response), onAccept: onAccept)
+        try await HTTPPluginEnterResult(
+            body: process(phase, request: request, response: response), isAuthorized: isResultAuthorized, onAccept: onAccept,
+        )
     }
 }
 

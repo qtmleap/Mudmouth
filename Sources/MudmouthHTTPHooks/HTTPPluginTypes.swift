@@ -60,16 +60,26 @@ public struct HTTPPluginResponse: Sendable, Equatable {
 public struct HTTPPluginEnterResult: Sendable {
     /// Replaces that leg's JSON body; `nil` means no mutation.
     public var body: Data?
+    /// Whether everything that contributed to this result may still do so, for a revocation that
+    /// `HTTPPluginProcessing.isAuthorized` does not see. Asked at most once, after that check succeeded again and within the
+    /// same deadline. `false` rejects the whole result exactly like a failed `HTTPPluginProcessing.isAuthorized`; `nil` leaves
+    /// the decision to that check alone.
+    public var isAuthorized: (@Sendable () async -> Bool)?
     /// The side effects of the phase. Called at most once, and only when the result is committed: the phase finished in
-    /// time, the authorization check after it succeeded, the connection is still open and `body` could be applied.
+    /// time, the authorization checks after it succeeded, the connection is still open and `body` could be applied.
     /// Otherwise it is released without a call, and the original message is forwarded or the connection closes.
     ///
     /// Runs on a serial queue of the connection, never on its event loop, so it may take locks. It does not delay the
     /// message, which may already be forwarded, or its connection closed, by the time it runs.
     public var onAccept: (@Sendable () -> Void)?
 
-    public init(body: Data? = nil, onAccept: (@Sendable () -> Void)? = nil) {
+    public init(
+        body: Data? = nil,
+        isAuthorized: (@Sendable () async -> Bool)? = nil,
+        onAccept: (@Sendable () -> Void)? = nil,
+    ) {
         self.body = body
+        self.isAuthorized = isAuthorized
         self.onAccept = onAccept
     }
 }

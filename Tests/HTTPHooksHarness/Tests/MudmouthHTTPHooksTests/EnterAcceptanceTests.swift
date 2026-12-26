@@ -55,7 +55,97 @@ final class EnterAcceptanceTests: XCTestCase {
         }
     }
 
+    func testAResultThatIsStillAuthorizedIsCommitted() async throws {
+        for phase in Self.phases {
+            try await run(phase) { scene in
+                let checks = scene.replaceBody { true }
+                try await scene.suspendFinalCheck()
+                XCTAssertEqual(checks.count, 0, "\(phase): the general check comes first")
+
+                await scene.finalCheck.open()
+                try await expectEqual(scene.forwarded(), [Fixture.mutated], "\(phase)")
+                try await expectTrue(scene.rig.eventually { scene.accepted.count == 1 }, "\(phase)")
+                await scene.rig.loop.advanceTime(by: .seconds(20))
+                try await scene.rig.quiet()
+                XCTAssertEqual(scene.accepted.count, 1, "\(phase)")
+                XCTAssertEqual(checks.count, 1, "\(phase)")
+            }
+        }
+    }
+
+    func testAResultWithoutItsOwnCheckOnlyNeedsTheGeneralOne() async throws {
+        for (phase, isAuthorized) in Self.phases.flatMap({ [($0, true), ($0, false)] }) {
+            try await run(phase) { scene in
+                scene.rig.processor.setResult(phase, .success(Data(Fixture.mutated.utf8)))
+                XCTAssertNil(scene.rig.processor.isResultAuthorized)
+                try await scene.suspendFinalCheck()
+                scene.rig.processor.setAuthorized(isAuthorized)
+                await scene.finalCheck.open()
+                if isAuthorized {
+                    try await expectEqual(scene.forwarded(), [Fixture.mutated], "\(phase)")
+                    try await expectTrue(scene.rig.eventually { scene.accepted.count == 1 }, "\(phase)")
+                } else {
+                    try await expectTrue(scene.rig.waitForClose(), "\(phase)")
+                    try await scene.assertDiscarded(isClosed: true)
+                }
+            }
+        }
+    }
+
     // MARK: Discarded
+
+    /// The general check still succeeds: only a contributor of this result was revoked.
+    func testAResultThatIsNoLongerAuthorizedIsDiscarded() async throws {
+        for phase in Self.phases {
+            try await run(phase) { scene in
+                let checks = scene.replaceBody { false }
+                await scene.finalCheck.open()
+                try await scene.start()
+                try await expectTrue(scene.rig.waitForClose(), "\(phase)")
+                try await scene.assertDiscarded(isClosed: true)
+                XCTAssertEqual(checks.count, 1, "\(phase)")
+                XCTAssertEqual(scene.rig.processor.authorizationCheckCount, scene.finalNumber, "\(phase)")
+                try await expectTrue(scene.rig.processor.isAuthorized(), "\(phase)")
+            }
+        }
+    }
+
+    func testAnAuthorizedResultCannotReplaceTheGeneralCheck() async throws {
+        for phase in Self.phases {
+            try await run(phase) { scene in
+                let checks = scene.replaceBody { true }
+                try await scene.suspendFinalCheck()
+                scene.rig.processor.setAuthorized(false)
+                await scene.finalCheck.open()
+                try await expectTrue(scene.rig.waitForClose(), "\(phase)")
+                try await scene.assertDiscarded(isClosed: true)
+                XCTAssertEqual(checks.count, 0, "\(phase)")
+            }
+        }
+    }
+
+    func testADeadlineDuringTheCheckOfTheResultDiscardsIt() async throws {
+        for phase in Self.phases {
+            try await run(phase) { scene in
+                let resultCheck = Gate()
+                let checks = scene.replaceBody {
+                    await resultCheck.wait()
+                    return true
+                }
+                await scene.finalCheck.open()
+                try await scene.start()
+                try await expectTrue(scene.rig.eventually { checks.count == 1 }, "\(phase)")
+                await scene.rig.loop.advanceTime(by: .seconds(5))
+                let bodies = try await scene.forwarded()
+                // Its late success must not matter any more.
+                await resultCheck.open()
+                XCTAssertEqual(bodies, [scene.original], "\(phase): the original is forwarded instead")
+                try await scene.assertDiscarded()
+                try await expectEqual(scene.forwarded(), [scene.original], "\(phase)")
+                XCTAssertTrue(scene.rig.downstream.isActive, "\(phase)")
+            }
+        }
+    }
 
     func testADeadlineDuringTheFinalCheckDiscardsTheSideEffects() async throws {
         for phase in Self.phases {
@@ -172,6 +262,17 @@ final class EnterAcceptanceTests: XCTestCase {
             } else {
                 try await rig.sendJSONResponse(original)
             }
+        }
+
+        /// Makes the phase return a replacement with its own authorization check, whose calls are counted.
+        func replaceBody(isAuthorized: @escaping @Sendable () async -> Bool) -> Counter {
+            let checks = Counter()
+            rig.processor.setResult(phase, .success(Data(Fixture.mutated.utf8)))
+            rig.processor.isResultAuthorized = {
+                checks.increment()
+                return await isAuthorized()
+            }
+            return checks
         }
 
         func suspendFinalCheck() async throws {

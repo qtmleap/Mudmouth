@@ -91,16 +91,21 @@ extension HTTPHookHandler {
     ) async -> Outcome {
         guard await processor.isAuthorized() else { return Outcome(authorized: false) }
         var outcome = Outcome(authorized: true)
+        var isResultAuthorized: (@Sendable () async -> Bool)?
         do {
             let result = try await processor.processEnter(phase, request: request, response: response)
             outcome.replacement = result.body
             outcome.onAccept = result.onAccept
+            isResultAuthorized = result.isAuthorized
             outcome.kind = .executed
         } catch {
             outcome.kind = .failed
         }
         // Immediately before applying or forwarding the buffered result.
         outcome.authorized = await processor.isAuthorized()
+        if outcome.authorized, let isResultAuthorized {
+            outcome.authorized = await isResultAuthorized()
+        }
         return outcome
     }
 
