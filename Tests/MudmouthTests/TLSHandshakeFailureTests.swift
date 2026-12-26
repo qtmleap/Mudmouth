@@ -252,7 +252,7 @@ private final class FailureProbe: HTTPExchangeObserving, Sendable {
     func responseEnd() {}
 }
 
-private final class Responder: ChannelInboundHandler {
+final class Responder: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias OutboundOut = ByteBuffer
 
@@ -274,7 +274,7 @@ private final class Responder: ChannelInboundHandler {
 }
 
 /// Closes the connection, below TLS and so without an alert, as soon as the proxy answered the handshake.
-private final class HangUp: ChannelInboundHandler {
+final class HangUp: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
 
     private let isReset: Bool
@@ -292,20 +292,23 @@ private final class HangUp: ChannelInboundHandler {
 }
 
 /// Opens the tunnel, then starts TLS and sends one request through it as soon as its own handshake completed.
-private final class TunnelClient: ChannelInboundHandler {
+final class TunnelClient: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias OutboundOut = ByteBuffer
 
     private let context: NIOSSLContext?
     private let hangUp: HangUp?
-    private let requestHost: String
+    private let request: String
     private let reply: EventLoopPromise<String>
     private var isEstablished = false
 
-    init(context: NIOSSLContext?, hangUp: HangUp?, requestHost: String, reply: EventLoopPromise<String>) {
+    /// - Parameter request: What to send instead of a `GET` for `requestHost`.
+    init(
+        context: NIOSSLContext?, hangUp: HangUp? = nil, requestHost: String = "example.com", request: String? = nil, reply: EventLoopPromise<String>,
+    ) {
         self.context = context
         self.hangUp = hangUp
-        self.requestHost = requestHost
+        self.request = request ?? "GET / HTTP/1.1\r\nHost: \(requestHost)\r\n\r\n"
         self.reply = reply
     }
 
@@ -331,7 +334,6 @@ private final class TunnelClient: ChannelInboundHandler {
             context.fireErrorCaught(error)
         }
         // The server handler of the proxy only completes with this request, while the upstream handshake may still fail.
-        let request = "GET / HTTP/1.1\r\nHost: \(requestHost)\r\n\r\n"
         context.writeAndFlush(wrapOutboundOut(ByteBuffer(string: request)), promise: nil)
     }
 

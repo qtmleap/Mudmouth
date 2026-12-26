@@ -36,7 +36,7 @@ final class RecordStore: @unchecked Sendable {
     private let operations: Operations
     private let maxTotalBytes: Int
     private let lockURL: URL?
-    private let epochURL: URL?
+    private let epochs: HistoryEpochCache
     /// Seconds to wait for the lock. The exchanges that wait meanwhile use up the recording budget, so it must end even
     /// when the holder of the lock never finishes.
     private let lockTimeout: TimeInterval
@@ -57,6 +57,8 @@ final class RecordStore: @unchecked Sendable {
     /// an exchange of another host cannot hide the failure.
     private var unprunedHosts: Set<String> = []
 
+    /// - Parameter epochs: The ones of the tunnel run, which uses them for the exchanges it enqueues here.
+    /// - Parameter epochURL: The file to use without `epochs`. It is read immediately then.
     init(
         container: ModelContainer,
         defaults: UserDefaults = CaptureAuthorization.defaults,
@@ -66,9 +68,10 @@ final class RecordStore: @unchecked Sendable {
         lockTimeout: TimeInterval = defaultLockTimeout,
         contentionCooldown: Duration = .seconds(2),
         followUpDelay: Duration = .milliseconds(50),
+        epochs: HistoryEpochCache? = nil,
         epochURL: URL? = nil,
     ) {
-        self.epochURL = epochURL
+        self.epochs = epochs ?? .init(storage: .init(epochURL: epochURL))
         self.contentionCooldown = contentionCooldown
         self.followUpDelay = followUpDelay
         self.container = container
@@ -78,8 +81,6 @@ final class RecordStore: @unchecked Sendable {
         self.operations = operations
         self.lockURL = lockURL
         self.lockTimeout = lockTimeout
-        // So that the event loop only has to read it. Tried again for every exchange if this fails.
-        _ = try? HistoryErasureEpoch.ensureCurrent(epochURL: epochURL)
     }
 
     /// `nil` when the history cannot be opened: the tunnel then forwards traffic without recording it.
@@ -87,12 +88,12 @@ final class RecordStore: @unchecked Sendable {
         defaults: UserDefaults = CaptureAuthorization.defaults,
         lockURL: URL? = nil,
         lockTimeout: TimeInterval = defaultLockTimeout,
-        epochURL: URL? = nil,
+        epochs: HistoryEpochCache? = nil,
         open: () throws -> ModelContainer = ModelContainer.openShared,
     ) -> RecordStore? {
         do {
             return try RecordStore(
-                container: open(), defaults: defaults, lockURL: lockURL, lockTimeout: lockTimeout, epochURL: epochURL,
+                container: open(), defaults: defaults, lockURL: lockURL, lockTimeout: lockTimeout, epochs: epochs,
             )
         } catch {
             ProxyRecorder.setRecordingError(.storeUnavailable, in: defaults)
@@ -102,24 +103,27 @@ final class RecordStore: @unchecked Sendable {
 
     /// Saves one exchange after the ones enqueued before, without blocking the caller. `completion` runs on the queue.
     /// Once the store is drained, the exchange is lost, which is flagged and counted.
-    /// - Parameter capturedEpoch: The epoch of the history when the exchange was captured. An erasure of the history between
-    ///   then and the save covers the exchange. If omitted, the exchange counts as captured now: the caller then reads the
-    ///   small file of the epoch, without a lock, and writes it only when it is missing.
+    /// - Parameter arrival: When the request arrived. An erasure of the history between then and the save covers the exchange.
+    ///   Required on an event loop: if omitted, the exchange counts as captured now, and the caller waits until the small file
+    ///   of the epoch is read, or written when it is missing.
     func enqueue(
         _ message: HTTP.MessageContainer,
-        capturedEpoch: Result<String, any Error>? = nil,
+        arrival: HistoryArrival? = nil,
         isCounted: Bool = false,
         isConsentGranted: @escaping @Sendable () -> Bool,
         completion: @escaping @Sendable (UUID?) -> Void,
     ) {
         let notifier = HistoryChangeNotifier.shared
-        let epoch = capturedEpoch ?? Result { try HistoryErasureEpoch.ensureCurrent(epochURL: epochURL) }
+        let arrival = arrival ?? epochs.currentArrival()
         let pending = PendingSaves.Save(
             message: message,
-            epoch: epoch,
+            arrival: arrival,
             isCounted: isCounted,
+            isConsentGranted: isConsentGranted,
             // The user does not want an erased exchange any more, just like one without consent.
-            isWanted: { [epochURL] in isConsentGranted() && !Self.isErased(since: epoch, epochURL: epochURL) },
+            // Not when that is unknown, also because there is no file any more: such an exchange is not saved either, but as a
+            // loss, so that a lost or damaged file does not go unnoticed.
+            isWanted: { [epochs] in isConsentGranted() && !arrival.isErased(asOf: try? epochs.current()) },
             completion: { id in HistoryChangeNotifier.$shared.withValue(notifier) { completion(id) } },
         )
         // Often finds nothing left to do, because the one before saved this exchange too.
@@ -131,13 +135,6 @@ final class RecordStore: @unchecked Sendable {
         if !isAccepted {
             giveUp([pending])
         }
-    }
-
-    /// Whether the history was erased after `epoch`. `false` when that is unknown, also because there is no file any more:
-    /// such an exchange is not saved either, but as a loss, so that a lost or damaged file does not go unnoticed.
-    private static func isErased(since epoch: Result<String, any Error>, epochURL: URL?) -> Bool {
-        guard let current = try? HistoryErasureEpoch.current(epochURL: epochURL), let epoch = try? epoch.get() else { return false }
-        return current != epoch
     }
 
     /// Saves the exchanges that wait, up to the limits of one batch, and completes each of them, oldest first. An exchange
@@ -166,6 +163,8 @@ final class RecordStore: @unchecked Sendable {
         for save in saves {
             finish(save, outcome: outcomes[save.id] ?? .unwanted, retention: retention)
         }
+        // Only now, because it may start an epoch after the file was lost, which would hide that these exchanges are a loss.
+        epochs.refresh()
         if retention.hasMore {
             scheduleFollowUp()
         }
@@ -175,7 +174,8 @@ final class RecordStore: @unchecked Sendable {
     }
 
     private func saveLocked(_ saves: [PendingSaves.Save]) -> [Int: SaveBatch.Outcome] {
-        let batch = SaveBatch(saving: saves, in: writer.context, epochURL: epochURL, operations: operations) { [pendingSaves] in
+        let epoch = try? epochs.current()
+        let batch = SaveBatch(saving: saves, in: writer.context, epoch: epoch, operations: operations) { [pendingSaves] in
             pendingSaves.isPending($0.id)
         }
         for save in saves where batch.outcomes[save.id]?.recordID != nil {
@@ -349,16 +349,21 @@ extension RecordStore {
         if await writer.queue.finishesPendingWork(by: lockDeadline) {
             return
         }
-        giveUp(pendingSaves.abandon(includingStarted: false))
+        let abandoned = pendingSaves.abandon(includingStarted: false)
+        // The history may have been erased while they waited. The file may also be what the queue is stuck with.
+        await epochs.update(by: deadline)
+        giveUp(abandoned)
         if await writer.queue.finishesPendingWork(by: deadline) {
             return
         }
         giveUp(pendingSaves.abandon(includingStarted: true))
     }
 
-    /// Without consent or after an erasure nothing would have been saved, which is not a loss.
+    /// Without consent or after an erasure nothing would have been saved, which is not a loss. Also called on the event loop, so
+    /// only an erasure that is known already counts.
     private func giveUp(_ saves: [PendingSaves.Save]) {
-        for save in saves where save.isWanted() {
+        let epoch = epochs.latest
+        for save in saves where save.isConsentGranted() && !save.arrival.isErased(asOf: epoch) {
             ProxyRecorder.flagLostExchange(.saveFailed, isCounted: save.isCounted, in: defaults)
         }
         // The others are completed when their attempt ends.

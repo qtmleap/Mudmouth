@@ -37,16 +37,10 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
     private struct PendingRecord {
         var message: HTTP.MessageContainer
         let reservation: RecordingBudget.Reservation
-        /// Read when the request arrived. Erasing the history from then on covers the exchange too, even while the request
-        /// waits to be forwarded, or while its response or the end of it is still on the way.
-        let epoch: Result<String, any Error>
+        /// Erasing the history from then on covers the exchange too, even while the request or its response is still on the way.
+        let arrival: HistoryArrival
         /// A part of a body did not fit into the budget. Such an exchange is counted only once.
         var isIncomplete = false
-    }
-
-    /// What is remembered of a request until it is forwarded.
-    private struct Arrival: Sendable {
-        let epoch: Result<String, any Error>
     }
 
     /// Records kept for each host. Older ones are deleted when a new exchange is saved.
@@ -79,8 +73,9 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
         return host
     }
 
+    /// Never waits for the disk, because every connection of the tunnel is served by the event loop this runs on.
     public func requestArrived(_ head: HTTPRequestHead) -> (any Sendable)? {
-        recordableHost(of: head).map { _ in Arrival(epoch: stores.captureEpoch()) }
+        recordableHost(of: head).map { _ in stores.epochs.arrival() }
     }
 
     /// For a request that is forwarded as soon as it arrives.
@@ -88,10 +83,15 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
         requestHead(head, arrival: requestArrived(head))
     }
 
-    /// - Parameter arrival: Without one the request is not recorded, because it is unknown which erasures cover it.
+    /// - Parameter arrival: Without one, or without a known epoch, it is unknown which erasures cover the request, so it is not recorded.
     public func requestHead(_ head: HTTPRequestHead, arrival: (any Sendable)?) {
-        guard let host = recordableHost(of: head), let arrival = arrival as? Arrival, stores.prepare() else {
+        guard let host = recordableHost(of: head), let arrival = arrival as? HistoryArrival, stores.prepare() else {
             queues.append(nil)
+            return
+        }
+        guard arrival.epoch != nil else {
+            queues.append(nil)
+            Self.flagLostExchange(.saveFailed, in: stores.defaults)
             return
         }
         let request = HTTP.Request(head: head, host: host)
@@ -101,7 +101,7 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
             dropExchange()
             return
         }
-        queues.append(.init(message: .init(request: request), reservation: reservation, epoch: arrival.epoch))
+        queues.append(.init(message: .init(request: request), reservation: reservation, arrival: arrival))
     }
 
     public func requestBody(_ buffer: ByteBuffer) {
@@ -200,7 +200,7 @@ public final class ProxyRecorder: NotificationHandler, HTTPExchangeObserving {
         // Read now, because the messages belong to the context of the store once they are saved.
         let requestPath = message.request.path
         store.enqueue(
-            message, capturedEpoch: pending.epoch, isCounted: pending.isIncomplete, isConsentGranted: isConsentGranted,
+            message, arrival: pending.arrival, isCounted: pending.isIncomplete, isConsentGranted: isConsentGranted,
         ) { [isConsentGranted, stores] recordID in
             reservation.release()
             // Saving cleared the error, but this exchange was already waiting when a later one was dropped.

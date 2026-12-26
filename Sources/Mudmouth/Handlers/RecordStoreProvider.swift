@@ -28,11 +28,15 @@ final class RecordStoreProvider: Sendable {
     nonisolated(unsafe) let defaults: UserDefaults
     let failures: CaptureFailureLog
     private let state: OSAllocatedUnfairLock<State>
-    private let epochURL: URL?
+    /// The history the exchanges of this run belong to, as far as it is known without waiting for a file.
+    let epochs: HistoryEpochCache
     private let openStore: @Sendable () -> RecordStore?
     private let now: @Sendable () -> ContinuousClock.Instant
 
-    /// Makes the first attempt immediately. A failure is flagged as the recording error.
+    /// Makes the first attempt immediately. A failure is flagged as the recording error. Blocks until the epoch of the history was
+    /// read, so that nothing that arrives afterwards has to wait for it: create this before the proxy accepts connections, and not
+    /// on its event loop.
+    /// - Parameter epochs: Replaces the ones kept in the file at `epochURL`.
     init(
         defaults: UserDefaults = CaptureAuthorization.defaults,
         open: @escaping @Sendable () throws -> ModelContainer = { try ModelContainer.openShared() },
@@ -42,8 +46,10 @@ final class RecordStoreProvider: Sendable {
         lockURL: URL? = nil,
         lockTimeout: TimeInterval = RecordStore.defaultLockTimeout,
         epochURL: URL? = nil,
+        epochs: HistoryEpochCache? = nil,
     ) {
-        self.epochURL = epochURL
+        let epochs = epochs ?? .init(storage: .init(epochURL: epochURL))
+        self.epochs = epochs
         self.failures = failures
         // Hosts that failed before the failures moved to their own file must not stay behind unseen.
         defaults.removeObject(forKey: ProxyRecorder.legacyFailuresKey)
@@ -52,7 +58,7 @@ final class RecordStoreProvider: Sendable {
         self.now = now
         nonisolated(unsafe) let defaults = defaults
         openStore = {
-            RecordStore.shared(defaults: defaults, lockURL: lockURL, lockTimeout: lockTimeout, epochURL: epochURL, open: open)
+            RecordStore.shared(defaults: defaults, lockURL: lockURL, lockTimeout: lockTimeout, epochs: epochs, open: open)
         }
         let store = openStore()
         state = .init(initialState: State(store: store, retryAt: now() + Self.retryInterval))
@@ -79,12 +85,6 @@ final class RecordStoreProvider: Sendable {
             ProxyRecorder.flagLostExchange(.storeUnavailable, in: defaults)
         }
         return isRecordable
-    }
-
-    /// The epoch of the history for an exchange that begins now, from the file the store compares it with. Also works while
-    /// the store is still being opened. Only reads that small file, unless it is missing.
-    func captureEpoch() -> Result<String, any Error> {
-        Result { try HistoryErasureEpoch.ensureCurrent(epochURL: epochURL) }
     }
 
     /// The store for a finished exchange. Without one the exchange is lost, which is flagged and counted.

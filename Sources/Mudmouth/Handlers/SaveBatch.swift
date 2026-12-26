@@ -36,26 +36,25 @@ struct SaveBatch {
     private let isPending: (PendingSaves.Save) -> Bool
     private(set) var outcomes: [Int: Outcome] = [:]
 
-    /// - Parameter epochURL: The file of the epoch. It cannot change while the lock is held.
+    /// - Parameter epoch: The current one, read while the lock is held: it cannot change until that is released. `nil` when it is
+    ///   unknown whether the history was erased, because the file is missing or damaged.
     init(
         saving saves: [PendingSaves.Save],
         in context: ModelContext,
-        epochURL: URL?,
+        epoch: HistoryErasureEpoch.Marker?,
         operations: RecordStore.Operations,
         isPending: @escaping (PendingSaves.Save) -> Bool,
     ) {
         self.context = context
         self.operations = operations
         self.isPending = isPending
-        // Without a file it is unknown whether the history was erased, just like with one that is damaged.
-        let current = try? HistoryErasureEpoch.current(epochURL: epochURL)
         commit(saves.filter { save in
-            guard let current, let epoch = try? save.epoch.get() else {
+            guard let epoch, save.arrival.epoch != nil else {
                 outcomes[save.id] = .lost(.saveFailed)
                 return false
             }
             outcomes[save.id] = .unwanted
-            return epoch == current
+            return save.arrival.belongs(to: epoch)
         })
     }
 

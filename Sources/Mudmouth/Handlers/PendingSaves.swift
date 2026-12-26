@@ -15,11 +15,11 @@ final class PendingSaves: Sendable {
     struct Save: Sendable {
         fileprivate(set) var id = 0
         let message: HTTP.MessageContainer
-        /// The epoch of the history when the exchange was captured. A failure when that could not be read.
-        let epoch: Result<String, any Error>
+        let arrival: HistoryArrival
         /// The exchange was counted as dropped before, because it is incomplete.
         let isCounted: Bool
-        /// `false` without consent, or once the history was erased.
+        let isConsentGranted: @Sendable () -> Bool
+        /// `false` without consent, or once the history was erased. Reads the file of the epoch, which may block.
         let isWanted: @Sendable () -> Bool
         /// Runs exactly once on the queue of the writer, with the ID of the record or `nil` when there is none.
         let completion: @Sendable (UUID?) -> Void
@@ -28,14 +28,16 @@ final class PendingSaves: Sendable {
 
         init(
             message: HTTP.MessageContainer,
-            epoch: Result<String, any Error>,
+            arrival: HistoryArrival,
             isCounted: Bool,
+            isConsentGranted: @escaping @Sendable () -> Bool,
             isWanted: @escaping @Sendable () -> Bool,
             completion: @escaping @Sendable (UUID?) -> Void,
         ) {
             self.message = message
-            self.epoch = epoch
+            self.arrival = arrival
             self.isCounted = isCounted
+            self.isConsentGranted = isConsentGranted
             self.isWanted = isWanted
             self.completion = completion
             byteCount = message.request.storedByteCount + message.response.storedByteCount
