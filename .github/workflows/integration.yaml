@@ -60,6 +60,8 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/MudmouthDerivedData" \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/MudmouthSourcePackages" \
             -onlyUsePackageVersionsFromResolvedFile \
-            -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO
+            -skipPackagePluginValidation \
+            ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO
       # Mudmouth has no SwiftPM test target. Interceptor's CI pins this package
       # revision and runs its app integration unit and simulator UI tests.
