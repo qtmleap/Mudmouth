@@ -240,6 +240,8 @@ public final class HistoryErasureEpochTests: XCTestCase {
         let store = try RecordStore(
             container: container, defaults: defaults, lockURL: SharedStoreLock.defaultURL(findDirectory: { directory }), epochURL: epochURL,
         )
+        let storeURL = directory.appendingPathComponent("History/Mudmouth.sqlite")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storeURL.path))
         store.writer.queue.suspend()
         let queued = enqueue(message("/queued"), in: store)
         let reset = Result { try ModelContainer.resetSharedStore(in: cache, directory: directory) }
@@ -248,18 +250,23 @@ public final class HistoryErasureEpochTests: XCTestCase {
         XCTAssertNil(queued.wait())
         XCTAssertNotNil(try HistoryErasureEpoch.current(epochURL: epochURL))
         XCTAssertEqual(ProxyRecorder.droppedExchangeSummary(in: defaults).count, 0)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("Mudmouth.sqlite").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storeURL.path))
     }
 
     func testAResetDeletesNothingWhenTheEpochCannotAdvance() throws {
         let directory = try makeDirectory()
-        let storeURL = directory.appendingPathComponent("Mudmouth.sqlite")
-        try Data("x".utf8).write(to: storeURL)
+        let storeURLs = ["Mudmouth.sqlite", "History/Mudmouth.sqlite"].map { directory.appendingPathComponent($0) }
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("History"), withIntermediateDirectories: true)
+        for storeURL in storeURLs {
+            try Data("x".utf8).write(to: storeURL)
+        }
         // Not empty, so that it cannot be replaced by a file.
         let blocker = directory.appendingPathComponent("mudmouth-history-epoch.json/blocker")
         try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
         XCTAssertThrowsError(try ModelContainer.resetSharedStore(in: .init(), directory: directory))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: storeURL.path))
+        for storeURL in storeURLs {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: storeURL.path), storeURL.path)
+        }
     }
 
     // MARK: - Helpers
