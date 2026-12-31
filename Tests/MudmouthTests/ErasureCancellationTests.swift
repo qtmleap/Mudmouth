@@ -111,7 +111,7 @@ public final class ErasureCancellationTests: XCTestCase {
         let container: ModelContainer
         let marker: HistoryErasureEpoch.Marker
 
-        var storeURL: URL { directory.appendingPathComponent("Mudmouth.sqlite") }
+        var storeURL: URL { directory.appendingPathComponent("History/Mudmouth.sqlite") }
         var lockURL: URL { directory.appendingPathComponent("mudmouth-store.lock") }
         var epochURL: URL { HistoryErasureEpoch.url(in: directory) }
     }

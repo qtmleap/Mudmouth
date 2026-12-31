@@ -17,43 +17,52 @@ public final class ModelContainerTests: XCTestCase {
     private enum Failure: Error { case expected }
 
     func testTheSharedStoreIsExcludedFromBackupBeforeItIsCreated() throws {
-        let url = try makeStoreURL()
-        let directory = url.deletingLastPathComponent()
-        XCTAssertFalse(try BackupExclusion().isExcluded(directory))
+        let directory = try makeDirectory()
+        let url = directory.appendingPathComponent("History/Mudmouth.sqlite")
         let isStoreMissing = OSAllocatedUnfairLock(initialState: false)
-        var exclusion = BackupExclusion()
-        exclusion.isExcluded = { directory in
-            isStoreMissing.withLock { $0 = !FileManager.default.fileExists(atPath: url.path) }
-            return try BackupExclusion().isExcluded(directory)
-        }
+        let recorder = ExclusionRecorder { isStoreMissing.withLock { $0 = !FileManager.default.fileExists(atPath: url.path) } }
 
-        let container = try ModelContainer.openShared(in: .init(), directory: { directory }, backupExclusion: exclusion)
-        XCTAssertEqual(container.configurations.map(\.url), [url])
+        let container = try ModelContainer.openShared(in: .init(), directory: { directory }, backupExclusion: recorder.exclusion)
+        XCTAssertEqual(container.configurations.map(\.url.path), [url.path])
         XCTAssertTrue(isStoreMissing.withLock { $0 })
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
-        XCTAssertTrue(try BackupExclusion().isExcluded(directory))
+        assertOnlyHistoryIsExcluded(in: directory, by: recorder)
+        // The sandbox of a device denies this for the root of the App Group container.
+        XCTAssertFalse(try BackupExclusion().isExcluded(directory))
+        XCTAssertTrue(try BackupExclusion().isExcluded(directory.appendingPathComponent("History")))
     }
 
-    func testTheSharedStoreIsNotOpenedWithoutBackupExclusion() throws {
-        let url = try makeStoreURL()
-        let directory = url.deletingLastPathComponent()
-        let cache = SharedContainerCache()
-        func open(_ exclusion: BackupExclusion) throws -> ModelContainer {
-            try ModelContainer.openShared(in: cache, directory: { directory }, backupExclusion: exclusion)
-        }
+    func testTheSharedStoreIsNeitherOpenedNorMovedWithoutBackupExclusion() throws {
+        for hasLegacyStore in [false, true] {
+            let directory = try makeDirectory()
+            if hasLegacyStore {
+                try writeLegacyStore(to: directory)
+            }
+            let files = try contents(of: directory)
+            let cache = SharedContainerCache()
+            func open(_ exclusion: BackupExclusion) throws -> ModelContainer {
+                try ModelContainer.openShared(in: cache, directory: { directory }, backupExclusion: exclusion)
+            }
 
-        XCTAssertThrowsError(try open(.init(exclude: { _ in throw Failure.expected }))) { XCTAssertTrue($0 is Failure) }
-        XCTAssertThrowsError(try open(.init(exclude: { _ in }, isExcluded: { _ in throw Failure.expected }))) { XCTAssertTrue($0 is Failure) }
-        // Reported as a success, but without any effect on the disk.
-        XCTAssertThrowsError(try open(.init(exclude: { _ in }))) { error in
-            XCTAssertEqual(error as? SharedStoreError, .backupExclusionFailed)
-            XCTAssertNotEqual(error.localizedDescription, "ERROR_BACKUP_EXCLUSION_FAILED")
-        }
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+            XCTAssertThrowsError(try open(.init(exclude: { _ in throw Failure.expected }))) { XCTAssertTrue($0 is Failure) }
+            XCTAssertThrowsError(try open(.init(exclude: { _ in }, isExcluded: { _ in throw Failure.expected }))) {
+                XCTAssertTrue($0 is Failure)
+            }
+            // Reported as a success, but without any effect on the disk.
+            XCTAssertThrowsError(try open(.init(exclude: { _ in }))) { error in
+                XCTAssertEqual(error as? SharedStoreError, .backupExclusionFailed)
+                XCTAssertNotEqual(error.localizedDescription, "ERROR_BACKUP_EXCLUSION_FAILED")
+            }
+            XCTAssertNil(cache.opened)
+            XCTAssertEqual(try contents(of: directory.appendingPathComponent("History")), [:])
+            // Opening the store takes the lock, whose file stays.
+            XCTAssertEqual(try contents(of: directory).filter { $0.key != "mudmouth-store.lock" }, files)
 
-        // The failures are not kept, so a later attempt succeeds and its container is reused.
-        let container = try open(.init())
-        XCTAssertIdentical(try open(.init(exclude: { _ in throw Failure.expected })), container)
+            // The failures are not kept, so a later attempt succeeds and its container is reused.
+            let container = try open(.init())
+            XCTAssertEqual(try hosts(in: container), hasLegacyStore ? ["example.com"] : [])
+            XCTAssertIdentical(try open(.init(exclude: { _ in throw Failure.expected })), container)
+        }
     }
 
     func testUnreadableStoreThrowsAndIsUsableAfterRemoval() throws {
@@ -115,8 +124,8 @@ public final class ModelContainerTests: XCTestCase {
     }
 
     func testResettingWaitsForTheLockAndDeletesNothingWithoutIt() throws {
-        let url = try makeStoreURL()
-        let directory = url.deletingLastPathComponent()
+        let directory = try makeDirectory()
+        let url = directory.appendingPathComponent("History/Mudmouth.sqlite")
         let cache = SharedContainerCache()
         let opened = try ModelContainer.openShared(in: cache, directory: { directory })
         opened.mainContext.insert(RecordGroup(host: "example.com", records: []))
@@ -151,94 +160,77 @@ public final class ModelContainerTests: XCTestCase {
         XCTAssertNotIdentical(reopened, opened)
         XCTAssertEqual(try reopened.makeContext().fetchCount(FetchDescriptor<RecordGroup>()), 0)
     }
+}
 
-    private func makeStoreURL() throws -> URL {
+// MARK: - Helpers
+
+extension ModelContainerTests {
+    static let storeNames = ["Mudmouth.sqlite", "Mudmouth.sqlite-shm", "Mudmouth.sqlite-wal"]
+    static let markerName = ".migrating-legacy"
+
+    /// Excludes for real, and remembers for which directories that was attempted or checked.
+    struct ExclusionRecorder {
+        let urls = OSAllocatedUnfairLock<[URL]>(initialState: [])
+        let exclusion: BackupExclusion
+
+        /// - Parameter onCheck: Runs when the exclusion is about to be read back.
+        init(onCheck: @escaping @Sendable () throws -> Void) {
+            exclusion = .init(exclude: { [urls] url in
+                urls.withLock { $0.append(url) }
+                try BackupExclusion().exclude(url)
+            }, isExcluded: { [urls] url in
+                urls.withLock { $0.append(url) }
+                try onCheck()
+                return try BackupExclusion().isExcluded(url)
+            })
+        }
+    }
+
+    func assertOnlyHistoryIsExcluded(in directory: URL, by recorder: ExclusionRecorder, line: UInt = #line) {
+        let urls = recorder.urls.withLock { $0 }
+        XCTAssertFalse(urls.isEmpty, line: line)
+        for url in urls {
+            XCTAssertNotEqual(url.standardizedFileURL.path, directory.standardizedFileURL.path, line: line)
+            XCTAssertEqual(url, directory.appendingPathComponent("History", isDirectory: true), line: line)
+        }
+    }
+
+    /// Leaves the files as they are when the process ends without closing the store: the record is not in the SQLite file yet.
+    func writeLegacyStore(to directory: URL) throws {
+        let url = try makeStoreURL()
+        let container = try ModelContainer.open(at: url)
+        container.mainContext.insert(RecordGroup(host: "example.com", records: []))
+        try container.mainContext.save()
+        try withExtendedLifetime(container) {
+            for name in Self.storeNames {
+                let source = url.deletingLastPathComponent().appendingPathComponent(name)
+                try FileManager.default.copyItem(at: source, to: directory.appendingPathComponent(name))
+            }
+        }
+    }
+
+    func hosts(in container: ModelContainer) throws -> [String] {
+        try container.makeContext().fetch(FetchDescriptor<RecordGroup>()).map(\.host)
+    }
+
+    /// The files of a directory by name, without its subdirectories.
+    func contents(of directory: URL) throws -> [String: Data] {
+        let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey])
+        return try urls.reduce(into: [:]) { files, url in
+            if try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory != true {
+                files[url.lastPathComponent] = try Data(contentsOf: url)
+            }
+        }
+    }
+
+    func makeDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MudmouthTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        return directory.appendingPathComponent("Mudmouth.sqlite")
-    }
-}
-
-/// The models as they were before ordered headers, the truncation flag and the stored size.
-private enum PreviousSchema {
-    @Model
-    final class RecordGroup {
-        @Attribute(.unique) var host: String
-        @Relationship(deleteRule: .cascade, inverse: \PreviousSchema.Record.host) var records: [PreviousSchema.Record]
-
-        init(host: String, records: [PreviousSchema.Record]) {
-            self.host = host
-            self.records = records
-        }
+        return directory
     }
 
-    @Model
-    final class Record {
-        @Attribute(.unique) var id = UUID()
-        var capturedAt: Date = Date()
-        var method: String
-        var path: String
-        var host: PreviousSchema.RecordGroup?
-        @Relationship(deleteRule: .cascade) var request: PreviousSchema.Request
-        @Relationship(deleteRule: .cascade) var response: PreviousSchema.Response
-
-        init(method: String, path: String, request: PreviousSchema.Request, response: PreviousSchema.Response) {
-            self.method = method
-            self.path = path
-            self.request = request
-            self.response = response
-        }
-    }
-
-    @Model
-    final class Request {
-        @Attribute(.unique) var id = UUID()
-        var version = "HTTP/1.1"
-        var host: String
-        var path: String
-        var header: Data
-        var method = "GET"
-        var data: Data?
-
-        init(host: String, path: String, header: Data, data: Data?) {
-            self.host = host
-            self.path = path
-            self.header = header
-            self.data = data
-        }
-    }
-
-    @Model
-    final class Response {
-        @Attribute(.unique) var id = UUID()
-        var header: Data
-        var data: Data?
-        var code: UInt = 200
-        var phrase = "OK"
-
-        init(header: Data, data: Data?) {
-            self.header = header
-            self.data = data
-        }
-    }
-
-    @MainActor
-    static func write(to url: URL) throws {
-        let container = try ModelContainer(
-            for: PreviousSchema.RecordGroup.self, PreviousSchema.Record.self,
-            configurations: ModelConfiguration(url: url, cloudKitDatabase: .none),
-        )
-        let record = try PreviousSchema.Record(
-            method: "GET", path: "/old",
-            request: .init(
-                host: "example.com", path: "/old", header: JSONSerialization.data(withJSONObject: ["Host": "example.com"]), data: Data("body".utf8),
-            ),
-            response: .init(
-                header: JSONSerialization.data(withJSONObject: ["Set-Cookie": "a=1; Path=/; b=2; Secure"]), data: Data("ok".utf8),
-            ),
-        )
-        container.mainContext.insert(PreviousSchema.RecordGroup(host: "example.com", records: [record]))
-        try container.mainContext.save()
+    func makeStoreURL() throws -> URL {
+        try makeDirectory().appendingPathComponent("Mudmouth.sqlite")
     }
 }

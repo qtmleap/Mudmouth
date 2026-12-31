@@ -29,6 +29,11 @@ final class SharedContainerCache: @unchecked Sendable {
     private let lock = NSLock()
     private var container: ModelContainer?
 
+    /// The container that is already open. Waits while it is being opened or reset.
+    var opened: ModelContainer? {
+        lock.withLock { container }
+    }
+
     func container(orOpen open: () throws -> ModelContainer) throws -> ModelContainer {
         try lock.withLock {
             if let container {
@@ -80,6 +85,9 @@ public extension ModelContainer {
 
     /// Opens the capture history in the App Group container. The opened container is reused by later calls.
     /// Throws without opening it when it cannot be kept out of backups.
+    ///
+    /// Must not be called while holding the `SharedStoreLock` of the store. Unless the container is already open, blocks the
+    /// calling thread for up to 5 seconds while someone else holds that lock, then throws `SharedStoreLockError.lockTimeout`.
     static func openShared() throws -> ModelContainer {
         try openShared(in: sharedCache, directory: sharedDirectory)
     }
@@ -107,10 +115,24 @@ extension ModelContainer {
         return try! ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
     }()
 
+    /// The store is moved and opened under one hold of the store lock, so that no other process resets it in between.
+    /// That lock comes first and the cache second, as in `resetSharedStore`: the other way round, both could wait for each other.
+    /// An open container needs no store lock.
     static func openShared(
-        in cache: SharedContainerCache, directory: () throws -> URL, backupExclusion: BackupExclusion = .init(),
+        in cache: SharedContainerCache,
+        directory: () throws -> URL,
+        backupExclusion: BackupExclusion = .init(),
+        lockTimeout: TimeInterval = 5.0,
     ) throws -> ModelContainer {
-        try cache.container { try open(at: storeURL(in: directory()), backupExclusion: backupExclusion) }
+        if let container = cache.opened {
+            return container
+        }
+        let directory = try directory()
+        let lockURL = try SharedStoreLock.defaultURL(findDirectory: { directory })
+        return try SharedStoreLock.withLock(lockURL: lockURL, timeout: lockTimeout) {
+            try migrateLegacyStoreIfNeeded(in: directory, backupExclusion: backupExclusion)
+            return try cache.container { try open(at: storeURL(in: directory), backupExclusion: backupExclusion) }
+        }
     }
 
     /// The lock comes first: without it the files stay, and so must the container that is open for them. Whoever holds it
@@ -126,7 +148,10 @@ extension ModelContainer {
                 guard shouldCancel?() != true else { throw SharedStoreLockError.cancelled }
                 try HistoryErasureEpoch.advance(epochURL: HistoryErasureEpoch.url(in: directory))
             }, removing: {
+                // The legacy one first: should this fail halfway, it must not be left as the only one, to be moved again.
+                try removeStore(at: legacyStoreURL(in: directory))
                 try removeStore(at: storeURL(in: directory))
+                try removeItemIfPresent(atPath: migrationMarkerURL(in: directory).path)
             })
         }
     }
@@ -136,13 +161,79 @@ extension ModelContainer {
         return directory
     }
 
+    /// In a directory of its own, because on a device the sandbox does not let the root of the App Group container be excluded
+    /// from backups. The Simulator does.
     private static func storeURL(in directory: URL) -> URL {
+        directory.appendingPathComponent("History", isDirectory: true).appendingPathComponent("Mudmouth.sqlite")
+    }
+
+    /// Where versions up to 1.0.1 kept the store.
+    private static func legacyStoreURL(in directory: URL) -> URL {
         directory.appendingPathComponent("Mudmouth.sqlite")
     }
 
-    /// The directory is excluded from backups before the store is created in it, and nothing is created if that fails.
+    /// Exists while the legacy store is being moved. Tells the files that were moved already from unrelated leftovers.
+    private static func migrationMarkerURL(in directory: URL) -> URL {
+        storeURL(in: directory).deletingLastPathComponent().appendingPathComponent(".migrating-legacy")
+    }
+
+    /// Moves the store of an older version to its new location, unless there is one already. Call it with the store lock held.
+    ///
+    /// The SQLite file goes last, which completes the move. Until then nobody opens the new location, where the store would
+    /// lack the captures in its write-ahead log. When a step fails or the process ends in between, every file is still at one
+    /// of the two locations, and the next call moves the rest.
+    ///
+    /// Throws when it cannot be told whether there is a store: a new one would hide the history that may exist.
+    private static func migrateLegacyStoreIfNeeded(in directory: URL, backupExclusion: BackupExclusion) throws {
+        let (source, destination) = (legacyStoreURL(in: directory), storeURL(in: directory))
+        let marker = migrationMarkerURL(in: directory)
+        // The store is only ever moved to the new location, so when it is at neither of them, there is none.
+        guard try !itemExists(atPath: destination.path), try itemExists(atPath: source.path) else {
+            // Left behind when the process ended right after the last step. A later move must not take it for its own.
+            return try removeItemIfPresent(atPath: marker.path)
+        }
+        try prepareStoreDirectory(destination.deletingLastPathComponent(), backupExclusion: backupExclusion)
+        let sidecars = ["-shm", "-wal"]
+        if try !itemExists(atPath: marker.path) {
+            // Nothing was moved yet, so these belong to another store. SQLite would apply them to this one.
+            for suffix in sidecars {
+                try removeItemIfPresent(atPath: destination.path + suffix)
+            }
+            try Data().write(to: marker)
+        }
+        for suffix in sidecars {
+            // Replaces a leftover: the file next to the SQLite file is the one that belongs to it.
+            guard rename(source.path + suffix, destination.path + suffix) != 0, errno != ENOENT else { continue }
+            throw lastError()
+        }
+        // Fails rather than replace a store.
+        try FileManager.default.moveItem(at: source, to: destination)
+        try removeItemIfPresent(atPath: marker.path)
+    }
+
+    /// Unlike `FileManager.fileExists(atPath:)`, does not report an item as missing when it could not be looked up.
+    private static func itemExists(atPath path: String) throws -> Bool {
+        var info = stat()
+        if lstat(path, &info) == 0 {
+            return true
+        }
+        guard errno == ENOENT else { throw lastError() }
+        return false
+    }
+
+    private static func lastError() -> POSIXError {
+        .init(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    /// Creates the directory if necessary. Nothing may be put into it when this throws.
+    private static func prepareStoreDirectory(_ directory: URL, backupExclusion: BackupExclusion) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try backupExclusion.apply(to: directory)
+    }
+
+    /// The directory is excluded from backups before the store is created in it, and no store is created if that fails.
     static func open(at url: URL, backupExclusion: BackupExclusion = .init()) throws -> ModelContainer {
-        try backupExclusion.apply(to: url.deletingLastPathComponent())
+        try prepareStoreDirectory(url.deletingLastPathComponent(), backupExclusion: backupExclusion)
         let configuration = ModelConfiguration(url: url, cloudKitDatabase: .none)
         return try ModelContainer(for: RecordGroup.self, Record.self, configurations: configuration)
     }
@@ -150,11 +241,15 @@ extension ModelContainer {
     /// Removes the SQLite file and its siblings. Files that do not exist are not an error.
     static func removeStore(at url: URL) throws {
         for suffix in ["", "-wal", "-shm"] {
-            do {
-                try FileManager.default.removeItem(atPath: url.path + suffix)
-            } catch CocoaError.fileNoSuchFile {
-                continue
-            }
+            try removeItemIfPresent(atPath: url.path + suffix)
+        }
+    }
+
+    private static func removeItemIfPresent(atPath path: String) throws {
+        do {
+            try FileManager.default.removeItem(atPath: path)
+        } catch CocoaError.fileNoSuchFile {
+            return
         }
     }
 }
